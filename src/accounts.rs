@@ -17,6 +17,8 @@ pub struct AccountManager {
     allow_native_pairing: bool,
     #[cfg(feature = "native")]
     native_pairing_timeout: Option<std::time::Duration>,
+    #[cfg(feature = "native")]
+    native_setup_progress: Option<tokio::sync::watch::Sender<crate::NativeSetupStage>>,
 }
 
 struct SessionLease(File);
@@ -57,6 +59,8 @@ impl AccountManager {
             allow_native_pairing: false,
             #[cfg(feature = "native")]
             native_pairing_timeout: None,
+            #[cfg(feature = "native")]
+            native_setup_progress: None,
         })
     }
 
@@ -70,6 +74,15 @@ impl AccountManager {
     #[cfg(feature = "native")]
     pub fn native_pairing(&mut self, enabled: bool) {
         self.allow_native_pairing = enabled;
+    }
+
+    /// Observes actual native startup, pairing and verification milestones.
+    #[cfg(feature = "native")]
+    pub fn native_setup_progress(
+        &mut self,
+        progress: Option<tokio::sync::watch::Sender<crate::NativeSetupStage>>,
+    ) {
+        self.native_setup_progress = progress;
     }
 
     /// Overrides the official-app pairing window (60 seconds by default).
@@ -298,7 +311,9 @@ impl AccountManager {
             .engine(self.engine);
         #[cfg(feature = "native")]
         {
-            builder = builder.native_pairing(self.allow_native_pairing);
+            builder = builder
+                .native_pairing(self.allow_native_pairing)
+                .native_setup_progress(self.native_setup_progress.clone());
             if let Some(timeout) = self.native_pairing_timeout {
                 builder = builder.native_pairing_timeout(timeout);
             }
@@ -425,6 +440,7 @@ impl AccountManager {
                         self.allow_native_pairing,
                         self.native_pairing_timeout
                             .unwrap_or(crate::session::DEFAULT_NATIVE_PAIRING_TIMEOUT),
+                        self.native_setup_progress.as_ref(),
                     )
                     .await;
             }

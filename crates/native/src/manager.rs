@@ -118,6 +118,14 @@ impl SoloistManager {
 
     /// Refreshes after 85 days; download age is a conservative policy, not a build-expiry assertion.
     pub async fn ensure_binary(&self) -> Result<PathBuf, ManagerError> {
+        self.ensure_binary_with_progress(|_, _| {}).await
+    }
+
+    /// Reports archive bytes received and the optional HTTP content length.
+    pub async fn ensure_binary_with_progress(
+        &self,
+        mut progress: impl FnMut(u64, Option<u64>),
+    ) -> Result<PathBuf, ManagerError> {
         Self::release_url()?;
         fs::create_dir_all(&self.root)?;
         let lock = fs::OpenOptions::new()
@@ -197,6 +205,8 @@ impl SoloistManager {
             .map_err(|e| ManagerError::Download(e.to_string()))?
             .error_for_status()
             .map_err(|e| ManagerError::Download(e.to_string()))?;
+        let total = response.content_length();
+        progress(0, total);
         let mut bytes = Vec::new();
         while let Some(chunk) = response
             .chunk()
@@ -209,6 +219,7 @@ impl SoloistManager {
                 ));
             }
             bytes.extend_from_slice(&chunk);
+            progress(bytes.len() as u64, total);
         }
         let manager = self.clone();
         tokio::task::spawn_blocking(move || {

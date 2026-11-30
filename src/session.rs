@@ -540,7 +540,14 @@ impl SpotCore {
         name: Option<&str>,
         allow_pairing: bool,
         pairing_timeout: Duration,
+        progress: Option<&tokio::sync::watch::Sender<crate::NativeSetupStage>>,
     ) {
+        let report = |stage| {
+            if let Some(progress) = progress {
+                progress.send_replace(stage);
+            }
+        };
+        report(crate::NativeSetupStage::Starting);
         let result = async {
             let account = self.api.users().me().await?;
             if account.tier != crate::AccountTier::Premium {
@@ -558,6 +565,7 @@ impl SpotCore {
                 name.unwrap_or(crate::native::DEFAULT_DEVICE_NAME),
             )
             .await?;
+            report(crate::NativeSetupStage::Verifying);
             if let Err(error) =
                 authenticate_native(&self.api, &native, Duration::from_secs(10)).await
             {
@@ -569,6 +577,7 @@ impl SpotCore {
                     .unwrap_or(crate::native::DEFAULT_DEVICE_NAME)
                     .to_owned();
                 native.shutdown().await?;
+                report(crate::NativeSetupStage::Pairing);
                 let pairing = crate::native::NativeBackend::pair_with(
                     key.clone(),
                     paths,
@@ -582,6 +591,7 @@ impl SpotCore {
                     name.unwrap_or(crate::native::DEFAULT_DEVICE_NAME),
                 )
                 .await?;
+                report(crate::NativeSetupStage::Verifying);
                 if let Err(verification) =
                     authenticate_native(&self.api, &native, Duration::from_secs(60)).await
                 {

@@ -345,3 +345,12 @@ mod skip_tests {
         assert_eq!(skip_target(u64::MAX, -15_000, None), u64::MAX - 15_000);
     }
 }
+
+/// Native setup milestones; contains no credentials or account data.
+#[cfg(feature = "native")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeSetupStage {
+    Starting,
+    Pairing,
+    Verifying,
+}
