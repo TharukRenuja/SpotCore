@@ -591,12 +591,12 @@ fn write_profile_json(path: &Path, value: &serde_json::Value) -> Result<(), Erro
 fn prepare_chromium_drm(
     profile: &Path,
     browser: &Path,
-    library: Option<&Path>,
+    _library: Option<&Path>,
 ) -> Result<(), Error> {
     std::fs::create_dir_all(profile)
         .map_err(|_| Error::Backend("could not prepare Chromium profile".into()))?;
     #[cfg(target_os = "linux")]
-    if let Some(component) = library
+    if let Some(component) = _library
         .and_then(Path::parent)
         .into_iter()
         .flat_map(|p| p.ancestors())
