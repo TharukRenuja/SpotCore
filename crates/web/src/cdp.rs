@@ -241,6 +241,10 @@ impl Cdp {
         Ok(Self { requests, events })
     }
 
+    pub(crate) async fn closed(&self) {
+        self.requests.closed().await;
+    }
+
     pub(crate) async fn close(&self) {
         let _ = self.request("SpotCore.close", json!({})).await;
     }
