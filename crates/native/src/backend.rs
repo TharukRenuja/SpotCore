@@ -74,7 +74,12 @@ impl SoloistBackend {
         config.device_name = device_name.clone();
         let process = SoloistProcess::spawn(config)
             .await
-            .map_err(|e| Error::Backend(format!("Failed to start Soloist process: {}", e)))?;
+            .map_err(|error| match error {
+                crate::daemon::DaemonError::Timeout(_) => {
+                    Error::NativeStartupTimeout("starting the Soloist server")
+                }
+                error => Error::Backend(format!("Failed to start Soloist process: {error}")),
+            })?;
 
         let mut backend = Self::connect(process.ws_url()).await?;
         backend.device_name = Some(device_name);
@@ -114,7 +119,12 @@ impl SoloistBackend {
         config.device_name = device_name;
         SoloistProcess::pair(&config, timeout)
             .await
-            .map_err(|e| Error::Backend(format!("Failed to pair Soloist: {}", e)))
+            .map_err(|error| match error {
+                crate::daemon::DaemonError::PairTimeout(_) => {
+                    Error::NativeStartupTimeout("pairing with Spotify")
+                }
+                error => Error::Backend(format!("Failed to pair Soloist: {error}")),
+            })
     }
 
     /// Waits for the owned daemon to exit before releasing its executable lease.

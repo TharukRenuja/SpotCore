@@ -119,3 +119,7 @@ let builder = spotcore::SpotCore::builder()
 ```
 
 The override applies to the pairing attempt, not binary download, post-pair verification or ordinary device readiness. It is runtime configuration and is not saved as an account preference.
+
+Native daemon startup and pairing deadlines are reported as `Error::NativeStartupTimeout`, so consumers can distinguish a retryable timeout from storage or input failures. Windows Native and browser-supervisor launches suppress console windows. Cancelling daemon startup before WebSocket readiness kills the owned process.
+
+Automatic browser discovery includes standard Windows Chromium installations and browsers in the user's macOS Applications directory. Brave playback profiles opt into Widevine even before a CDM library is discovered. This does not bundle or guarantee a CDM; runtime EME and AAC checks remain authoritative. Formatting `NoCompatibleEngine` includes each candidate's failure and the recovery requirements, while structured attempts remain available to callers.

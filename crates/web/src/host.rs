@@ -253,6 +253,8 @@ fn engine_command(bin_path: &Path, root: &Path) -> Result<Command, Error> {
         ));
     }
     let mut cmd = Command::new(launcher);
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW for the background supervisor.
     if embedded.is_some() {
         cmd.arg(spotcore_engine::EMBEDDED_ARGUMENT);
     }
@@ -332,6 +334,19 @@ fn find_system_browsers() -> Vec<PathBuf> {
         }
     }
 
+    if cfg!(target_os = "macos")
+        && let Some(home) = home_dir()
+    {
+        for path in mac_paths {
+            if let Ok(relative) = Path::new(path).strip_prefix("/") {
+                let path = home.join(relative);
+                if path.is_file() {
+                    found.push(path);
+                }
+            }
+        }
+    }
+
     let win_fixed = [
         r"C:\Program Files\Google\Chrome\Application\chrome.exe",
         r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
@@ -347,6 +362,7 @@ fn find_system_browsers() -> Vec<PathBuf> {
     }
     let win_rel = [
         r"Google\Chrome\Application\chrome.exe",
+        r"Chromium\Application\chrome.exe",
         r"BraveSoftware\Brave-Browser\Application\brave.exe",
         r"Microsoft\Edge\Application\msedge.exe",
     ];
@@ -572,9 +588,6 @@ fn prepare_chromium_drm(
     browser: &Path,
     library: Option<&Path>,
 ) -> Result<(), Error> {
-    if library.is_none() {
-        return Ok(());
-    }
     std::fs::create_dir_all(profile)
         .map_err(|_| Error::Backend("could not prepare Chromium profile".into()))?;
     #[cfg(target_os = "linux")]
@@ -1785,7 +1798,9 @@ mod tests {
         );
         let untouched = root.join("no-cdm");
         prepare_chromium_drm(&untouched, Path::new("brave-browser"), None).unwrap();
-        assert!(!untouched.exists());
+        let state: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(untouched.join("Local State")).unwrap()).unwrap();
+        assert_eq!(state["brave"]["widevine_opted_in"], true);
         std::fs::remove_dir_all(root).unwrap();
     }
 
