@@ -125,3 +125,28 @@ Native daemon startup and pairing deadlines are reported as `Error::NativeStartu
 Automatic browser discovery includes standard Windows Chromium installations and browsers in the user's macOS Applications directory. Brave playback profiles opt into Widevine even before a CDM library is discovered. This does not bundle or guarantee a CDM; runtime EME and AAC checks remain authoritative. Formatting `NoCompatibleEngine` includes each candidate's failure and the recovery requirements, while structured attempts remain available to callers.
 
 Applications can observe actual startup/pairing/verification through `AccountManager::native_setup_progress` or the matching builder setter, using a Tokio watch sender of `NativeSetupStage`. Observing does not enable pairing. `SoloistManager::ensure_binary_with_progress` reports received archive bytes and an optional HTTP content length; callers should use indeterminate progress when the total is unknown. The existing `ensure_binary` API remains available.
+
+## Application helper names
+
+`HelperNames::for_app("spotdesk")?` selects `spotdesk-engine` and `spotdesk-native`
+(with `.exe` on Windows). Supply `.helper_names(names)` on `AccountManager`,
+`SpotCoreBuilder` or `HostLauncher`; use the same names on `SoloistManager` when
+preparing native downloads separately. Display names still use
+`.application_name("SpotDesk")` and Connect names use `.device_name("SpotDesk")`.
+
+Build the Qt backend with
+`cmake -S host/qt -B build/qt -DSPOTCORE_ENGINE_NAME=spotdesk-engine`.
+Discovery prefers the selected name while retaining legacy Qt names. An explicit
+host path or environment override retains precedence. The app's embedded launcher
+continues to supervise the selected backend.
+
+The Qt CDP product identity remains `spotcore-engine`, independently of the
+executable filename and display name. Branding must never disable endpoint
+verification. Native naming copies existing fresh installs without changing the
+executable contents or download timestamp; execution locks, interrupted-update
+recovery and vendor notices are preserved. Keep one helper-name choice per data
+root. Data locations and account identities do not change.
+
+A filename or window title does not guarantee an OS firewall label. Windows
+executable metadata and platform signing remain packaging responsibilities.
+Renaming downloaded Soloist does not rewrite its resources or signature.

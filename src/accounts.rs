@@ -11,6 +11,7 @@ pub struct AccountManager {
     role: crate::BrowserRole,
     engine: crate::BrowserEngine,
     application_name: String,
+    helper_names: crate::HelperNames,
     device_name: Option<String>,
     prefer_native: bool,
     #[cfg(feature = "native")]
@@ -53,6 +54,7 @@ impl AccountManager {
             role: crate::BrowserRole::Playback,
             engine: crate::BrowserEngine::Auto,
             application_name: "SpotCore".into(),
+            helper_names: Default::default(),
             device_name: None,
             prefer_native: true,
             #[cfg(feature = "native")]
@@ -92,6 +94,11 @@ impl AccountManager {
         self.native_pairing_timeout = Some(timeout);
     }
 
+    pub fn helper_names(mut self, names: crate::HelperNames) -> Self {
+        self.helper_names = names;
+        self
+    }
+
     pub fn application_name(mut self, name: impl Into<String>) -> Self {
         self.application_name = name.into();
         self
@@ -127,6 +134,7 @@ impl AccountManager {
         let root = self.paths.root().to_owned();
         let store = self.store.clone();
         let application_name = self.application_name.clone();
+        let helper_names = self.helper_names.clone();
         let engine = self.engine;
         async move {
             let pending = blocking(move || {
@@ -173,6 +181,7 @@ impl AccountManager {
                 None => {
                     crate::SpotCore::builder()
                         .application_name(&application_name)
+                        .helper_names(helper_names)
                         .engine(engine)
                         .data_dir(&pending)
                         .profile_dir(pending.join("profile"))
@@ -295,6 +304,7 @@ impl AccountManager {
         if login {
             crate::web::HostLauncher::new()
                 .application_name(&self.application_name)
+                .helper_names(self.helper_names.clone())
                 .data_dir(paths.root())
                 .engine(self.engine)
                 .profile_dir(paths.profile())
@@ -304,6 +314,7 @@ impl AccountManager {
         }
         let mut builder = SpotCore::builder()
             .application_name(&self.application_name)
+            .helper_names(self.helper_names.clone())
             .data_dir(paths.root())
             .profile_dir(paths.profile())
             .web_options(self.web_options.clone())
@@ -436,11 +447,15 @@ impl AccountManager {
                     .try_native(
                         credentials,
                         &paths,
-                        self.device_name.as_deref(),
-                        self.allow_native_pairing,
-                        self.native_pairing_timeout
-                            .unwrap_or(crate::session::DEFAULT_NATIVE_PAIRING_TIMEOUT),
-                        self.native_setup_progress.as_ref(),
+                        crate::session::NativeSetup {
+                            name: self.device_name.as_deref(),
+                            allow_pairing: self.allow_native_pairing,
+                            pairing_timeout: self
+                                .native_pairing_timeout
+                                .unwrap_or(crate::session::DEFAULT_NATIVE_PAIRING_TIMEOUT),
+                            progress: self.native_setup_progress.as_ref(),
+                            helper_names: &self.helper_names,
+                        },
                     )
                     .await;
             }

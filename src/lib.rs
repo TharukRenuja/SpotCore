@@ -8,9 +8,9 @@ pub use spotcore_auth::{
 };
 pub use spotcore_core::{
     AudioQuality, Backend, BackendFuture, Capabilities, Command, Creator, CursorPage,
-    EngineFailure, Error, FeatureRestriction, Image, MediaItem, MediaKind, MediaMetadata, Page,
-    Paging, Paths, PlaybackEvent, PlaybackState, PlayerSnapshot, QualityReport, QualitySource,
-    Queue, QueueItem, RepeatMode, ShuffleMode,
+    EngineFailure, Error, FeatureRestriction, HelperNames, Image, MediaItem, MediaKind,
+    MediaMetadata, Page, Paging, Paths, PlaybackEvent, PlaybackState, PlayerSnapshot,
+    QualityReport, QualitySource, Queue, QueueItem, RepeatMode, ShuffleMode,
 };
 
 #[cfg(feature = "web")]

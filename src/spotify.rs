@@ -340,6 +340,7 @@ pub struct SpotCoreBuilder {
     native_pairing_timeout: Option<std::time::Duration>,
     #[cfg(feature = "native")]
     native_setup_progress: Option<tokio::sync::watch::Sender<crate::NativeSetupStage>>,
+    helper_names: crate::HelperNames,
     device_name: Option<String>,
     web_credentials: Option<crate::WebCredentials>,
 }
@@ -356,6 +357,12 @@ impl SpotCoreBuilder {
         progress: Option<tokio::sync::watch::Sender<crate::NativeSetupStage>>,
     ) -> Self {
         self.native_setup_progress = progress;
+        self
+    }
+
+    pub fn helper_names(mut self, names: crate::HelperNames) -> Self {
+        self.launcher = self.launcher.helper_names(names.clone());
+        self.helper_names = names;
         self
     }
 
@@ -457,11 +464,15 @@ impl SpotCoreBuilder {
             sdk.try_native(
                 credentials,
                 &paths,
-                self.device_name.as_deref(),
-                self.allow_native_pairing,
-                self.native_pairing_timeout
-                    .unwrap_or(crate::session::DEFAULT_NATIVE_PAIRING_TIMEOUT),
-                self.native_setup_progress.as_ref(),
+                crate::session::NativeSetup {
+                    name: self.device_name.as_deref(),
+                    allow_pairing: self.allow_native_pairing,
+                    pairing_timeout: self
+                        .native_pairing_timeout
+                        .unwrap_or(crate::session::DEFAULT_NATIVE_PAIRING_TIMEOUT),
+                    progress: self.native_setup_progress.as_ref(),
+                    helper_names: &self.helper_names,
+                },
             )
             .await;
         }
@@ -504,6 +515,8 @@ impl SpotCoreBuilder {
             .unwrap_or(crate::session::DEFAULT_NATIVE_PAIRING_TIMEOUT);
         #[cfg(feature = "native")]
         let progress = self.native_setup_progress.clone();
+        #[cfg(feature = "native")]
+        let helper_names = self.helper_names.clone();
         let web = self.launch_web().await?;
         let sdk = SpotCore::from_web(web);
         #[cfg(feature = "native")]
@@ -513,10 +526,13 @@ impl SpotCoreBuilder {
             sdk.try_native(
                 credentials,
                 &paths,
-                name.as_deref(),
-                allow_pairing,
-                pairing_timeout,
-                progress.as_ref(),
+                crate::session::NativeSetup {
+                    name: name.as_deref(),
+                    allow_pairing,
+                    pairing_timeout,
+                    progress: progress.as_ref(),
+                    helper_names: &helper_names,
+                },
             )
             .await;
         }

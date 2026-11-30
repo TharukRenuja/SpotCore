@@ -51,6 +51,15 @@ impl SoloistBackend {
         paths: &spotcore_core::paths::Paths,
         device_name: impl Into<String>,
     ) -> Result<Self, Error> {
+        Self::launch_named(api_key, paths, device_name, &Default::default()).await
+    }
+
+    pub async fn launch_named(
+        api_key: impl Into<String>,
+        paths: &spotcore_core::Paths,
+        device_name: impl Into<String>,
+        names: &spotcore_core::HelperNames,
+    ) -> Result<Self, Error> {
         let paths = paths.resolve()?;
         let device_name = device_name.into().trim().to_string();
         if device_name.is_empty() {
@@ -64,7 +73,7 @@ impl SoloistBackend {
             .prepare()
             .map_err(|error| Error::Backend(format!("cannot prepare native data root: {error}")))?;
 
-        let manager = SoloistManager::new(paths.native());
+        let manager = SoloistManager::new(paths.native()).helper_names(names.clone());
         let (binary_path, lease) = manager
             .acquire_binary()
             .await
@@ -96,6 +105,16 @@ impl SoloistBackend {
         device_name: impl Into<String>,
         timeout: std::time::Duration,
     ) -> Result<(), Error> {
+        Self::pair_named(api_key, paths, device_name, timeout, &Default::default()).await
+    }
+
+    pub async fn pair_named(
+        api_key: impl Into<String>,
+        paths: &spotcore_core::Paths,
+        device_name: impl Into<String>,
+        timeout: std::time::Duration,
+        names: &spotcore_core::HelperNames,
+    ) -> Result<(), Error> {
         let paths = paths.resolve()?;
         let device_name = device_name.into().trim().to_string();
         if device_name.is_empty() {
@@ -109,7 +128,7 @@ impl SoloistBackend {
             .prepare()
             .map_err(|error| Error::Backend(format!("cannot prepare native data root: {error}")))?;
 
-        let manager = SoloistManager::new(paths.native());
+        let manager = SoloistManager::new(paths.native()).helper_names(names.clone());
         let (binary_path, _lease) = manager
             .acquire_binary()
             .await

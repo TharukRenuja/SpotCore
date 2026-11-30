@@ -147,6 +147,10 @@ pub fn find_host() -> Option<PathBuf> {
 
 /// Same search as [`find_host`], but reads the data directory from `root`.
 fn find_host_in(root: &Path) -> Option<PathBuf> {
+    find_named_host_in(root, &spotcore_core::HelperNames::default())
+}
+
+fn find_named_host_in(root: &Path, names: &spotcore_core::HelperNames) -> Option<PathBuf> {
     for env in ["SPOTCORE_ENGINE", "SPOTCORE_HOST"] {
         if let Ok(path) = std::env::var(env) {
             let p = PathBuf::from(path);
@@ -156,7 +160,8 @@ fn find_host_in(root: &Path) -> Option<PathBuf> {
         }
     }
 
-    let bin_names = host_bin_names();
+    let mut bin_names = vec![format!("{}{EXE_SUFFIX}", names.engine())];
+    bin_names.extend(host_bin_names());
 
     if let Ok(mut exe) = std::env::current_exe() {
         exe.pop();
@@ -737,6 +742,7 @@ fn kill_process_group(group: Option<u32>) {
 #[derive(Clone)]
 pub struct HostLauncher {
     application_name: String,
+    helper_names: spotcore_core::HelperNames,
     host_path: Option<PathBuf>,
     data_root: Option<PathBuf>,
     profile_dir: Option<PathBuf>,
@@ -772,6 +778,7 @@ impl Default for HostLauncher {
     fn default() -> Self {
         Self {
             application_name: "SpotCore".into(),
+            helper_names: Default::default(),
             host_path: None,
             data_root: None,
             profile_dir: None,
@@ -791,6 +798,11 @@ impl Default for HostLauncher {
 impl HostLauncher {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn helper_names(mut self, names: spotcore_core::HelperNames) -> Self {
+        self.helper_names = names;
+        self
     }
 
     pub fn application_name(mut self, name: impl Into<String>) -> Self {
@@ -983,7 +995,7 @@ impl HostLauncher {
             system.profile_dir = Some(root.join("profiles/system"));
         }
         let mut qt = self.clone().engine(BrowserEngine::Qt);
-        qt.host_path = find_host_in(&root);
+        qt.host_path = find_named_host_in(&root, &self.helper_names);
         let mut candidates = vec![qt, system];
         let browsers = find_system_browsers();
         if browsers.is_empty() {
@@ -1147,10 +1159,12 @@ impl HostLauncher {
             return Ok((path.clone(), self.engine != BrowserEngine::Chromium));
         }
         let found = match self.engine {
-            BrowserEngine::Auto => find_host_in(&self.root()?)
+            BrowserEngine::Auto => find_named_host_in(&self.root()?, &self.helper_names)
                 .map(|path| (path, true))
                 .or_else(|| find_system_browser().map(|path| (path, false))),
-            BrowserEngine::Qt => find_host_in(&self.root()?).map(|path| (path, true)),
+            BrowserEngine::Qt => {
+                find_named_host_in(&self.root()?, &self.helper_names).map(|path| (path, true))
+            }
             BrowserEngine::Chromium => find_system_browser().map(|path| (path, false)),
             BrowserEngine::System => find_system_host(&self.root()?).map(|path| (path, true)),
         };
@@ -2113,6 +2127,28 @@ mod tests {
         assert_eq!(found.file_name().unwrap(), WIDEVINE_LIB);
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a locally built Qt helper in SPOTCORE_TEST_QT_ENGINE"]
+    async fn branded_qt_helper_passes_identity_verification() {
+        let binary = std::env::var_os("SPOTCORE_TEST_QT_ENGINE").expect("Qt helper path required");
+        let root = scratch("branded-qt");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut host = HostLauncher::new()
+            .application_name("SpotDesk")
+            .helper_names(spotcore_core::HelperNames::for_app("spotdesk").unwrap())
+            .engine(BrowserEngine::Qt)
+            .host_path(PathBuf::from(binary))
+            .data_dir(&root)
+            .profile_dir(root.join("profile"))
+            .defer_navigation(true)
+            .spawn_configured()
+            .await
+            .unwrap();
+        assert_eq!(host.engine(), BrowserEngine::Qt);
+        host.shutdown().await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

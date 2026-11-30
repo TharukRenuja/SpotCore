@@ -22,6 +22,7 @@ pub enum ManagerError {
 #[derive(Debug, Clone)]
 pub struct SoloistManager {
     root: PathBuf,
+    helper_names: spotcore_core::HelperNames,
 }
 
 impl Default for SoloistManager {
@@ -32,20 +33,40 @@ impl Default for SoloistManager {
 
 impl SoloistManager {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            helper_names: Default::default(),
+        }
     }
 
     pub fn root(&self) -> &Path {
         &self.root
     }
 
+    pub fn helper_names(mut self, names: spotcore_core::HelperNames) -> Self {
+        self.helper_names = names;
+        self
+    }
+
     pub fn binary_path(&self) -> PathBuf {
-        let exe = if cfg!(windows) {
-            "spotcore-native.exe"
-        } else {
-            "spotcore-native"
-        };
-        self.root.join(exe)
+        self.root.join(format!(
+            "{}{}",
+            self.helper_names.native(),
+            if cfg!(windows) { ".exe" } else { "" }
+        ))
+    }
+
+    fn allowed_binary(&self, file: &str) -> bool {
+        Path::new(file).components().count() == 1
+            && (file == self.binary_path().file_name().unwrap().to_string_lossy()
+                || file
+                    == if cfg!(windows) {
+                        "spotcore-native.exe"
+                    } else {
+                        "spotcore-native"
+                    }
+                || (file.starts_with("spotcore-native-")
+                    && file.ends_with(if cfg!(windows) { ".exe" } else { ".bin" })))
     }
 
     /// Resolves the official Spotify CDN archive URL for the current host architecture.
@@ -104,13 +125,7 @@ impl SoloistManager {
                 .ok()?,
         )
         .ok()?;
-        if Path::new(&installed.file).components().count() != 1
-            || !(installed.file == self.binary_path().file_name().unwrap().to_string_lossy()
-                || (installed.file.starts_with("spotcore-native-")
-                    && installed
-                        .file
-                        .ends_with(if cfg!(windows) { ".exe" } else { ".bin" })))
-        {
+        if !self.allowed_binary(&installed.file) {
             return None;
         }
         Some(installed)
@@ -168,7 +183,14 @@ impl SoloistManager {
                 fs::copy(&source, &staged.0)?;
                 validate_binary(&staged.0)?;
                 let notice = Staged(self.root.join("native-migration.licenses.tmp"));
-                let source_notice = if source == self.binary_path() {
+                let source_notice = if old.file
+                    == if cfg!(windows) {
+                        "spotcore-native.exe"
+                    } else {
+                        "spotcore-native"
+                    }
+                    || source == self.binary_path()
+                {
                     self.root.join("spotcore-native.licenses.txt")
                 } else {
                     self.root.join(format!("{}.licenses.txt", old.file))
@@ -237,7 +259,8 @@ impl SoloistManager {
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_err(|_| ManagerError::Download("system clock is before Unix epoch".into()))?;
         let file = format!(
-            "spotcore-native-{}-{}{}",
+            "{}-{}-{}{}",
+            self.helper_names.native(),
             stamp.as_nanos(),
             std::process::id(),
             if cfg!(windows) { ".exe" } else { ".bin" }
@@ -343,6 +366,7 @@ impl SoloistManager {
         let bin = self.binary_path();
         let licenses = self.root.join("spotcore-native.licenses.txt");
         let pending = Pending {
+            file: Some(bin.file_name().unwrap().to_string_lossy().into_owned()),
             binary: bin.exists(),
             notice: licenses.exists(),
             installed: self.installed(),
@@ -389,7 +413,10 @@ impl SoloistManager {
             && old.file != bin.file_name().unwrap().to_string_lossy()
             && fs::remove_file(self.root.join(&old.file)).is_ok()
         {
-            let _ = fs::remove_file(self.root.join(format!("{}.licenses.txt", old.file)));
+            let old_notice = self.root.join(format!("{}.licenses.txt", old.file));
+            if old_notice != licenses {
+                let _ = fs::remove_file(old_notice);
+            }
         }
         Ok(bin)
     }
@@ -402,9 +429,19 @@ impl SoloistManager {
         let pending: Pending = serde_json::from_slice(&fs::read(&path)?).map_err(|_| {
             ManagerError::Extraction("invalid interrupted installation record".into())
         })?;
+        let file = pending.file.as_deref().unwrap_or(if cfg!(windows) {
+            "spotcore-native.exe"
+        } else {
+            "spotcore-native"
+        });
+        if !self.allowed_binary(file) {
+            return Err(ManagerError::Extraction(
+                "invalid interrupted executable name".into(),
+            ));
+        }
         for (target, backup, existed) in [
             (
-                self.binary_path(),
+                self.root.join(file),
                 self.root.join("native.previous"),
                 pending.binary,
             ),
@@ -439,6 +476,8 @@ const MAX_BINARY_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Pending {
+    #[serde(default)]
+    file: Option<String>,
     binary: bool,
     notice: bool,
     installed: Option<Installed>,
@@ -680,6 +719,7 @@ mod tests {
         let bin = manager.install_archive(&archive(), "zip").unwrap();
         let original = fs::read(&bin).unwrap();
         let pending = Pending {
+            file: None,
             binary: true,
             notice: true,
             installed: manager.installed(),
@@ -748,6 +788,52 @@ mod tests {
             }
             Err(error) => panic!("unexpected resolution error: {error}"),
         }
+    }
+
+    #[tokio::test]
+    async fn branded_install_reuses_legacy_binary_and_recovers_an_interrupted_update() {
+        let root = std::env::temp_dir().join(format!("spotcore-branded-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let legacy = SoloistManager::new(&root);
+        let old = legacy.install_archive(&archive(), "zip").unwrap();
+        let original = fs::read(&old).unwrap();
+        let age = legacy.installed().unwrap().downloaded_at;
+        let manager = SoloistManager::new(&root)
+            .helper_names(spotcore_core::HelperNames::for_app("spotdesk").unwrap());
+        let bin = manager.ensure_binary().await.unwrap();
+        assert!(
+            bin.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("spotdesk-native")
+        );
+        assert_eq!(fs::read(&bin).unwrap(), original);
+        assert_eq!(manager.installed().unwrap().downloaded_at, age);
+        let pending = Pending {
+            file: Some(bin.file_name().unwrap().to_string_lossy().into_owned()),
+            binary: true,
+            notice: true,
+            installed: manager.installed(),
+        };
+        write_json(&root.join("installed.pending"), &pending).unwrap();
+        fs::rename(&bin, root.join("native.previous")).unwrap();
+        fs::rename(
+            root.join("spotcore-native.licenses.txt"),
+            root.join("licenses.previous"),
+        )
+        .unwrap();
+        fs::write(&bin, b"broken").unwrap();
+        manager.recover_install().unwrap();
+        assert_eq!(fs::read(&bin).unwrap(), original);
+        assert!(manager.is_binary_fresh());
+        let lease = manager.execution_lock(true).unwrap();
+        assert!(matches!(
+            manager.install_archive(&archive(), "zip"),
+            Err(ManagerError::InUse)
+        ));
+        drop(lease);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

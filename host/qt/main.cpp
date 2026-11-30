@@ -265,7 +265,8 @@ int main(int argc, char **argv) {
     prctl(PR_SET_NAME, processName.constData(), 0, 0, 0);
 #endif
     QApplication app(argc, argv);
-    app.setApplicationName(applicationName);
+    // CDP exposes this technical identity; window and process names remain app-branded.
+    app.setApplicationName("spotcore-engine");
     QCommandLineParser parser;
     parser.setApplicationDescription(
         "SpotCore playback engine: a signed-in, hidden Spotify page controlled over CDP.");

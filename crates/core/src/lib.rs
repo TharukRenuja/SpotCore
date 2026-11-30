@@ -1,4 +1,6 @@
 //! Shared playback contract. No browser, audio, authentication, or UI dependencies.
+mod helpers;
+pub use helpers::HelperNames;
 mod models;
 pub mod paths;
 pub use models::*;
