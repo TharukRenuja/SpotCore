@@ -135,7 +135,7 @@ preparing native downloads separately. Display names still use
 `.application_name("SpotDesk")` and Connect names use `.device_name("SpotDesk")`.
 
 Build the Qt backend with
-`cmake -S host/qt -B build/qt -DSPOTCORE_ENGINE_NAME=spotdesk-engine`.
+`cmake -S host/qt -B build/qt -DSPOTCORE_ENGINE_NAME=spotdesk-engine -DSPOTCORE_APP_NAME=SpotDesk`.
 Discovery prefers the selected name while retaining legacy Qt names. An explicit
 host path or environment override retains precedence. The app's embedded launcher
 continues to supervise the selected backend.
@@ -147,6 +147,6 @@ executable contents or download timestamp; execution locks, interrupted-update
 recovery and vendor notices are preserved. Keep one helper-name choice per data
 root. Data locations and account identities do not change.
 
-A filename or window title does not guarantee an OS firewall label. Windows
-executable metadata and platform signing remain packaging responsibilities.
+A filename or window title does not guarantee an OS firewall label. The Qt build accepts `SPOTCORE_APP_NAME` for Windows ProductName and
+FileDescription resources. Platform signing remains a packaging responsibility.
 Renaming downloaded Soloist does not rewrite its resources or signature.
