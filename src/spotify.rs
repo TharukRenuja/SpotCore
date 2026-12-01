@@ -250,6 +250,20 @@ mod builder_tests {
 
     #[cfg(feature = "native")]
     #[test]
+    fn setup_observer_is_cloned_without_enabling_pairing() {
+        let (sender, receiver) = tokio::sync::watch::channel(crate::NativeSetupStage::Starting);
+        let builder = SpotCoreBuilder::new().native_setup_progress(Some(sender));
+        let copy = builder.clone();
+        copy.native_setup_progress
+            .as_ref()
+            .unwrap()
+            .send_replace(crate::NativeSetupStage::Pairing);
+        assert_eq!(*receiver.borrow(), crate::NativeSetupStage::Pairing);
+        assert!(!copy.allow_native_pairing);
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
     fn pairing_timeout_is_an_explicit_override_not_pairing_permission() {
         let builder = super::SpotCoreBuilder::new();
         assert_eq!(
@@ -324,6 +338,9 @@ pub struct SpotCoreBuilder {
     allow_native_pairing: bool,
     #[cfg(feature = "native")]
     native_pairing_timeout: Option<std::time::Duration>,
+    #[cfg(feature = "native")]
+    native_setup_progress: Option<tokio::sync::watch::Sender<crate::NativeSetupStage>>,
+    helper_names: crate::HelperNames,
     device_name: Option<String>,
     web_credentials: Option<crate::WebCredentials>,
 }
@@ -331,6 +348,22 @@ pub struct SpotCoreBuilder {
 impl SpotCoreBuilder {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Observes native setup without changing pairing permissions.
+    #[cfg(feature = "native")]
+    pub fn native_setup_progress(
+        mut self,
+        progress: Option<tokio::sync::watch::Sender<crate::NativeSetupStage>>,
+    ) -> Self {
+        self.native_setup_progress = progress;
+        self
+    }
+
+    pub fn helper_names(mut self, names: crate::HelperNames) -> Self {
+        self.launcher = self.launcher.helper_names(names.clone());
+        self.helper_names = names;
+        self
     }
 
     pub fn application_name(mut self, name: impl Into<String>) -> Self {
@@ -431,10 +464,15 @@ impl SpotCoreBuilder {
             sdk.try_native(
                 credentials,
                 &paths,
-                self.device_name.as_deref(),
-                self.allow_native_pairing,
-                self.native_pairing_timeout
-                    .unwrap_or(crate::session::DEFAULT_NATIVE_PAIRING_TIMEOUT),
+                crate::session::NativeSetup {
+                    name: self.device_name.as_deref(),
+                    allow_pairing: self.allow_native_pairing,
+                    pairing_timeout: self
+                        .native_pairing_timeout
+                        .unwrap_or(crate::session::DEFAULT_NATIVE_PAIRING_TIMEOUT),
+                    progress: self.native_setup_progress.as_ref(),
+                    helper_names: &self.helper_names,
+                },
             )
             .await;
         }
@@ -475,6 +513,10 @@ impl SpotCoreBuilder {
         let pairing_timeout = self
             .native_pairing_timeout
             .unwrap_or(crate::session::DEFAULT_NATIVE_PAIRING_TIMEOUT);
+        #[cfg(feature = "native")]
+        let progress = self.native_setup_progress.clone();
+        #[cfg(feature = "native")]
+        let helper_names = self.helper_names.clone();
         let web = self.launch_web().await?;
         let sdk = SpotCore::from_web(web);
         #[cfg(feature = "native")]
@@ -484,9 +526,13 @@ impl SpotCoreBuilder {
             sdk.try_native(
                 credentials,
                 &paths,
-                name.as_deref(),
-                allow_pairing,
-                pairing_timeout,
+                crate::session::NativeSetup {
+                    name: name.as_deref(),
+                    allow_pairing,
+                    pairing_timeout,
+                    progress: progress.as_ref(),
+                    helper_names: &helper_names,
+                },
             )
             .await;
         }

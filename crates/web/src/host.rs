@@ -147,6 +147,10 @@ pub fn find_host() -> Option<PathBuf> {
 
 /// Same search as [`find_host`], but reads the data directory from `root`.
 fn find_host_in(root: &Path) -> Option<PathBuf> {
+    find_named_host_in(root, &spotcore_core::HelperNames::default())
+}
+
+fn find_named_host_in(root: &Path, names: &spotcore_core::HelperNames) -> Option<PathBuf> {
     for env in ["SPOTCORE_ENGINE", "SPOTCORE_HOST"] {
         if let Ok(path) = std::env::var(env) {
             let p = PathBuf::from(path);
@@ -156,7 +160,8 @@ fn find_host_in(root: &Path) -> Option<PathBuf> {
         }
     }
 
-    let bin_names = host_bin_names();
+    let mut bin_names = vec![format!("{}{EXE_SUFFIX}", names.engine())];
+    bin_names.extend(host_bin_names());
 
     if let Ok(mut exe) = std::env::current_exe() {
         exe.pop();
@@ -253,6 +258,8 @@ fn engine_command(bin_path: &Path, root: &Path) -> Result<Command, Error> {
         ));
     }
     let mut cmd = Command::new(launcher);
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW for the background supervisor.
     if embedded.is_some() {
         cmd.arg(spotcore_engine::EMBEDDED_ARGUMENT);
     }
@@ -332,6 +339,19 @@ fn find_system_browsers() -> Vec<PathBuf> {
         }
     }
 
+    if cfg!(target_os = "macos")
+        && let Some(home) = home_dir()
+    {
+        for path in mac_paths {
+            if let Ok(relative) = Path::new(path).strip_prefix("/") {
+                let path = home.join(relative);
+                if path.is_file() {
+                    found.push(path);
+                }
+            }
+        }
+    }
+
     let win_fixed = [
         r"C:\Program Files\Google\Chrome\Application\chrome.exe",
         r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
@@ -347,6 +367,7 @@ fn find_system_browsers() -> Vec<PathBuf> {
     }
     let win_rel = [
         r"Google\Chrome\Application\chrome.exe",
+        r"Chromium\Application\chrome.exe",
         r"BraveSoftware\Brave-Browser\Application\brave.exe",
         r"Microsoft\Edge\Application\msedge.exe",
     ];
@@ -570,15 +591,12 @@ fn write_profile_json(path: &Path, value: &serde_json::Value) -> Result<(), Erro
 fn prepare_chromium_drm(
     profile: &Path,
     browser: &Path,
-    library: Option<&Path>,
+    _library: Option<&Path>,
 ) -> Result<(), Error> {
-    if library.is_none() {
-        return Ok(());
-    }
     std::fs::create_dir_all(profile)
         .map_err(|_| Error::Backend("could not prepare Chromium profile".into()))?;
     #[cfg(target_os = "linux")]
-    if let Some(component) = library
+    if let Some(component) = _library
         .and_then(Path::parent)
         .into_iter()
         .flat_map(|p| p.ancestors())
@@ -724,6 +742,7 @@ fn kill_process_group(group: Option<u32>) {
 #[derive(Clone)]
 pub struct HostLauncher {
     application_name: String,
+    helper_names: spotcore_core::HelperNames,
     host_path: Option<PathBuf>,
     data_root: Option<PathBuf>,
     profile_dir: Option<PathBuf>,
@@ -759,6 +778,7 @@ impl Default for HostLauncher {
     fn default() -> Self {
         Self {
             application_name: "SpotCore".into(),
+            helper_names: Default::default(),
             host_path: None,
             data_root: None,
             profile_dir: None,
@@ -778,6 +798,11 @@ impl Default for HostLauncher {
 impl HostLauncher {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn helper_names(mut self, names: spotcore_core::HelperNames) -> Self {
+        self.helper_names = names;
+        self
     }
 
     pub fn application_name(mut self, name: impl Into<String>) -> Self {
@@ -858,17 +883,18 @@ impl HostLauncher {
     }
 
     /// Verifies the managed login, then calls the application before closing its window.
-    /// Save credentials in `finish`. If it fails, report the error to the user;
-    /// the window stays open until they close it. The callback is not retried.
+    /// Save credentials in `finish`. Failures are returned promptly and the owned
+    /// window is cleaned up. The callback is never retried.
     pub async fn login_with<T, F>(self, finish: F) -> Result<T, Error>
     where
         F: std::ops::AsyncFnOnce(crate::Api) -> Result<T, Error>,
     {
-        let (host, _) = self.resolve_host()?;
+        let (host, is_engine) = self.resolve_host()?;
         let root = self.root()?;
         let profile = self.profile_dir.clone().unwrap_or(root.join("profile"));
         login_interactive_named(
-            Some(&host),
+            &host,
+            is_engine,
             Some(&profile),
             &self.application_name,
             &root,
@@ -970,7 +996,7 @@ impl HostLauncher {
             system.profile_dir = Some(root.join("profiles/system"));
         }
         let mut qt = self.clone().engine(BrowserEngine::Qt);
-        qt.host_path = find_host_in(&root);
+        qt.host_path = find_named_host_in(&root, &self.helper_names);
         let mut candidates = vec![qt, system];
         let browsers = find_system_browsers();
         if browsers.is_empty() {
@@ -1134,10 +1160,12 @@ impl HostLauncher {
             return Ok((path.clone(), self.engine != BrowserEngine::Chromium));
         }
         let found = match self.engine {
-            BrowserEngine::Auto => find_host_in(&self.root()?)
+            BrowserEngine::Auto => find_named_host_in(&self.root()?, &self.helper_names)
                 .map(|path| (path, true))
                 .or_else(|| find_system_browser().map(|path| (path, false))),
-            BrowserEngine::Qt => find_host_in(&self.root()?).map(|path| (path, true)),
+            BrowserEngine::Qt => {
+                find_named_host_in(&self.root()?, &self.helper_names).map(|path| (path, true))
+            }
             BrowserEngine::Chromium => find_system_browser().map(|path| (path, false)),
             BrowserEngine::System => find_system_host(&self.root()?).map(|path| (path, true)),
         };
@@ -1354,8 +1382,16 @@ pub async fn login_interactive(
     profile_dir: Option<&Path>,
 ) -> Result<(), Error> {
     let root = spotcore_core::Paths::discover()?;
+    let (host, is_engine) = host_path
+        .map(|path| (path.to_owned(), true))
+        .or_else(|| find_host().map(|path| (path, true)))
+        .or_else(|| find_system_browser().map(|path| (path, false)))
+        .ok_or_else(|| {
+            Error::Backend("no managed engine or Chromium browser found for login".into())
+        })?;
     login_interactive_named(
-        host_path,
+        &host,
+        is_engine,
         profile_dir,
         "SpotCore",
         root.root(),
@@ -1393,39 +1429,19 @@ async fn position_login(cdp: &crate::cdp::Cdp) {
     }).await;
 }
 
-async fn login_interactive_named<T, F>(
-    host_path: Option<&Path>,
-    profile_dir: Option<&Path>,
-    application_name: &str,
+fn login_command(
+    host_bin: &Path,
     root: &Path,
-    finish: F,
-) -> Result<T, Error>
-where
-    F: std::ops::AsyncFnOnce(crate::Api) -> Result<T, Error>,
-{
-    let host_bin = host_path
-        .map(PathBuf::from)
-        .or_else(find_host)
-        .or_else(find_system_browser)
-        .ok_or_else(|| {
-            Error::Backend("no spotcore-engine or Chromium browser found for login".into())
-        })?;
-    let profile = profile_dir
-        .map(PathBuf::from)
-        .unwrap_or_else(default_profile_dir);
-    spotcore_core::Paths::new(&profile)
-        .prepare()
-        .map_err(|_| Error::Backend("cannot prepare the isolated login profile".into()))?;
-    let is_engine = host_bin
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.contains("spotcore"));
-    let port = find_free_port()?;
-    let mut cmd = engine_command(&host_bin, root)?;
+    profile: &Path,
+    is_engine: bool,
+    application_name: &str,
+    port: u16,
+) -> Result<Command, Error> {
+    let mut cmd = engine_command(host_bin, root)?;
     cmd.env("SPOTCORE_APP_NAME", application_name);
     if is_engine {
         cmd.args(["--login", "--verified-login", "--profile-dir"])
-            .arg(&profile)
+            .arg(profile)
             .arg("--cdp-port")
             .arg(port.to_string());
     } else {
@@ -1447,11 +1463,50 @@ where
         })
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
-    let mut child = cmd
+    Ok(cmd)
+}
+
+async fn login_interactive_named<T, F>(
+    host_bin: &Path,
+    is_engine: bool,
+    profile_dir: Option<&Path>,
+    application_name: &str,
+    root: &Path,
+    finish: F,
+) -> Result<T, Error>
+where
+    F: std::ops::AsyncFnOnce(crate::Api) -> Result<T, Error>,
+{
+    let profile = profile_dir
+        .map(PathBuf::from)
+        .unwrap_or_else(default_profile_dir);
+    spotcore_core::Paths::new(&profile)
+        .prepare()
+        .map_err(|_| Error::Backend("cannot prepare the isolated login profile".into()))?;
+    let port = find_free_port()?;
+    let mut cmd = login_command(host_bin, root, &profile, is_engine, application_name, port)?;
+    let child = cmd
         .spawn()
         .map_err(|_| Error::Backend("failed to spawn the managed login window".into()))?;
+    let mut owned = ManagedHost {
+        process_group: if cfg!(unix) { child.id() } else { None },
+        child: Some(child),
+        port,
+        cdp_url: format!("http://127.0.0.1:{port}"),
+        is_custom_engine: is_engine,
+        engine: if is_engine {
+            BrowserEngine::Qt
+        } else {
+            BrowserEngine::Chromium
+        },
+    };
+    let child = owned.child.as_mut().expect("owned login process");
     let endpoint = format!("http://127.0.0.1:{port}");
+    let startup_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let cdp = loop {
+        if tokio::time::Instant::now() >= startup_deadline {
+            return Err(Error::Backend("The sign-in window did not become ready. Check the installed browser helper and try again.".into()));
+        }
         if child.try_wait().map_err(|_| Error::Disconnected)?.is_some() {
             return Err(Error::NotAuthenticated);
         }
@@ -1466,23 +1521,55 @@ where
         tokio::time::sleep(Duration::from_millis(250)).await;
     };
     position_login(&cdp).await;
-    let api = loop {
-        if child.try_wait().map_err(|_| Error::Disconnected)?.is_some() {
-            return Err(Error::NotAuthenticated);
+    let api = wait_for_login(child, &cdp, async |cookie| {
+        let api = crate::Api::from_cookie(cookie, &spotcore_core::Paths::new(root))?;
+        api.users().me().await?;
+        Ok(api)
+    })
+    .await?;
+    finish_login(child, &cdp, api, finish).await
+}
+
+async fn wait_for_login<T>(
+    child: &mut Child,
+    cdp: &crate::cdp::Cdp,
+    mut verify: impl std::ops::AsyncFnMut(String) -> Result<T, Error>,
+) -> Result<T, Error> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10 * 60);
+    let mut failures = 0;
+    loop {
+        let attempt = async {
+            match cdp.session_cookie().await {
+                Ok(cookie) => Ok(Some(verify(cookie).await)),
+                Err(Error::NotAuthenticated) => Ok(None),
+                Err(error) => Err(error),
+            }
+        };
+        let result = tokio::select! {
+            _ = child.wait() => return Err(Error::NotAuthenticated),
+            _ = cdp.closed() => return Err(Error::NotAuthenticated),
+            _ = tokio::time::sleep_until(deadline) => return Err(Error::Backend("The sign-in window timed out. Try signing in again.".into())),
+            result = tokio::time::timeout(Duration::from_secs(10), attempt) => result.unwrap_or(Err(Error::Timeout)),
+        };
+        match result {
+            Ok(Some(Ok(value))) => return Ok(value),
+            Ok(None) => {}
+            Err(Error::Disconnected) => return Err(Error::NotAuthenticated),
+            Ok(Some(Err(error))) | Err(error) => {
+                failures += 1;
+                if failures >= 3 {
+                    return Err(Error::Backend(format!(
+                        "Could not verify the Spotify sign-in after three attempts: {error}. Check your connection and try again."
+                    )));
+                }
+            }
         }
-        let verified = tokio::time::timeout(Duration::from_secs(10), async {
-            let cookie = cdp.session_cookie().await?;
-            let api = crate::Api::from_cookie(cookie, &spotcore_core::Paths::new(root))?;
-            api.users().me().await?;
-            Ok::<_, Error>(api)
-        })
-        .await;
-        if let Ok(Ok(api)) = verified {
-            break api;
+        tokio::select! {
+            _ = child.wait() => return Err(Error::NotAuthenticated),
+            _ = cdp.closed() => return Err(Error::NotAuthenticated),
+            _ = tokio::time::sleep(Duration::from_secs(2)) => {},
         }
-        tokio::time::sleep(Duration::from_secs(2)).await;
-    };
-    finish_login(&mut child, &cdp, api, finish).await
+    }
 }
 
 async fn finish_login<T, F>(
@@ -1494,12 +1581,8 @@ async fn finish_login<T, F>(
 where
     F: std::ops::AsyncFnOnce(crate::Api) -> Result<T, Error>,
 {
-    let result = finish(api).await;
-    if result.is_err() {
-        // Credential-store failures must not close the user's login window or retry a write.
-        child.wait().await.map_err(|_| Error::Disconnected)?;
-        return result;
-    }
+    let value = tokio::time::timeout(Duration::from_secs(30), finish(api)).await
+        .map_err(|_| Error::Backend("Saving the verified account timed out. Check your connection and credential store, then try again.".into()))??;
     if let Some(input) = child.stdin.as_mut() {
         use tokio::io::AsyncWriteExt;
         let _ = input.write_all(b"complete\n").await;
@@ -1509,16 +1592,15 @@ where
         cdp.request("Browser.close", serde_json::json!({})),
     )
     .await;
-    match tokio::time::timeout(Duration::from_secs(10), child.wait()).await {
-        Ok(waited) => {
-            waited.map_err(|_| Error::Disconnected)?;
-        }
-        Err(_) => {
-            // Preserve the saved account and wait for manual close if graceful shutdown was rejected.
-            child.wait().await.map_err(|_| Error::Disconnected)?;
-        }
+    if !matches!(
+        tokio::time::timeout(Duration::from_secs(5), child.wait()).await,
+        Ok(Ok(_))
+    ) {
+        // The account is saved; an unresponsive helper must not delay success indefinitely.
+        kill_process_group(if cfg!(unix) { child.id() } else { None });
+        let _ = tokio::time::timeout(Duration::from_secs(3), child.kill()).await;
     }
-    result
+    Ok(value)
 }
 
 #[cfg(test)]
@@ -1557,7 +1639,12 @@ mod tests {
                 if packet["method"] == "Browser.close" {
                     log.lock().unwrap().push("close");
                 }
-                let reply = serde_json::json!({"id":packet["id"],"result":{}});
+                let result = if packet["method"] == "Network.getCookies" {
+                    serde_json::json!({"cookies":[{"name":"sp_dc","domain":".spotify.com","value":"test-cookie"}]})
+                } else {
+                    serde_json::json!({})
+                };
+                let reply = serde_json::json!({"id":packet["id"],"result":result});
                 if socket
                     .send(Message::Text(reply.to_string().into()))
                     .await
@@ -1597,43 +1684,153 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn managed_login_does_not_close_or_retry_after_a_save_failure() {
-        use std::sync::atomic::{AtomicBool, Ordering};
+    async fn managed_login_returns_save_failure_without_waiting_for_manual_close() {
         let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let cdp = login_protocol(log.clone()).await;
-        let mut child = tokio::process::Command::new("/bin/sh")
-            .args(["-c", "read completion; exit 0"])
-            .stdin(Stdio::piped())
+        let mut child = tokio::process::Command::new("sleep")
+            .arg("60")
             .kill_on_drop(true)
             .spawn()
             .unwrap();
-        let input = child.stdin.take().unwrap();
-        let (saved, failed) = tokio::sync::oneshot::channel();
-        let ended = AtomicBool::new(false);
         let api = crate::Api::from_cookie(
             "test-cookie",
             &spotcore_core::Paths::new(scratch("login-save-failure")),
         )
         .unwrap();
-        let operation = async {
-            let result: Result<(), Error> = finish_login(&mut child, &cdp, api, async |_| {
+        let result: Result<(), Error> = tokio::time::timeout(
+            Duration::from_secs(1),
+            finish_login(&mut child, &cdp, api, async |_| {
                 log.lock().unwrap().push("save failed");
-                saved.send(()).unwrap();
                 Err(Error::Backend("credential store unavailable".into()))
-            })
-            .await;
-            ended.store(true, Ordering::SeqCst);
-            result
-        };
-        let manual_close = async {
-            failed.await.unwrap();
-            assert!(!ended.load(Ordering::SeqCst));
-            assert_eq!(*log.lock().unwrap(), ["save failed"]);
-            drop(input);
-        };
-        let (result, _) = tokio::join!(operation, manual_close);
+            }),
+        )
+        .await
+        .expect("save failure waited for window closure");
         assert!(result.is_err());
         assert_eq!(*log.lock().unwrap(), ["save failed"]);
+        child.kill().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn closing_login_transport_stops_verification_while_process_remains_alive() {
+        let cdp = login_protocol(Default::default()).await;
+        let mut child = Command::new("sleep")
+            .arg("60")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let (started, waiting) = tokio::sync::oneshot::channel();
+        let mut started = Some(started);
+        let verification = wait_for_login(&mut child, &cdp, async |_| {
+            started.take().unwrap().send(()).unwrap();
+            std::future::pending::<Result<(), Error>>().await
+        });
+        let close = async {
+            waiting.await.unwrap();
+            cdp.close().await;
+        };
+        let (result, _) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(2), verification),
+            close
+        );
+        assert!(matches!(result.unwrap(), Err(Error::NotAuthenticated)));
+        assert!(child.try_wait().unwrap().is_none());
+        child.kill().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn login_verification_stops_after_three_network_failures() {
+        let cdp = login_protocol(Default::default()).await;
+        let mut child = Command::new("sleep")
+            .arg("60")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut attempts = 0;
+        let result = tokio::time::timeout(
+            Duration::from_secs(7),
+            wait_for_login(&mut child, &cdp, async |_| {
+                attempts += 1;
+                Err::<(), _>(Error::Backend("simulated offline verification".into()))
+            }),
+        )
+        .await
+        .expect("verification retried indefinitely");
+        assert_eq!(attempts, 3);
+        assert!(result.unwrap_err().to_string().contains("three attempts"));
+        child.kill().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn saved_login_succeeds_even_if_browser_ignores_graceful_close() {
+        let cdp = login_protocol(Default::default()).await;
+        let mut child = Command::new("sleep")
+            .arg("60")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let api = crate::Api::from_cookie(
+            "test-cookie",
+            &spotcore_core::Paths::new(scratch("login-stubborn")),
+        )
+        .unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(9),
+            finish_login(&mut child, &cdp, api, async |_| Ok("saved")),
+        )
+        .await
+        .expect("successful login waited indefinitely");
+        assert_eq!(result.unwrap(), "saved");
+        assert!(child.try_wait().unwrap().is_some());
+    }
+
+    #[test]
+    fn branded_login_helper_uses_engine_flags_instead_of_chromium_flags() {
+        let root = scratch("branded-login-command");
+        std::fs::create_dir_all(&root).unwrap();
+        let backend = root.join("spotdesk-engine");
+        std::fs::write(&backend, "helper").unwrap();
+        std::fs::write(
+            root.join(format!("spotcore-engine{EXE_SUFFIX}")),
+            "launcher",
+        )
+        .unwrap();
+        let engine = login_command(
+            &backend,
+            &root,
+            &root.join("profile"),
+            true,
+            "SpotDesk",
+            1234,
+        )
+        .unwrap();
+        let args: Vec<_> = engine
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.iter().any(|arg| arg == "--verified-login"));
+        assert!(!args.iter().any(|arg| arg.starts_with("--user-data-dir=")));
+        let browser = login_command(
+            &backend,
+            &root,
+            &root.join("profile"),
+            false,
+            "SpotDesk",
+            1234,
+        )
+        .unwrap();
+        let args: Vec<_> = browser
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(!args.iter().any(|arg| arg == "--verified-login"));
+        assert!(args.iter().any(|arg| arg.starts_with("--user-data-dir=")));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1785,7 +1982,9 @@ mod tests {
         );
         let untouched = root.join("no-cdm");
         prepare_chromium_drm(&untouched, Path::new("brave-browser"), None).unwrap();
-        assert!(!untouched.exists());
+        let state: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(untouched.join("Local State")).unwrap()).unwrap();
+        assert_eq!(state["brave"]["widevine_opted_in"], true);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -2098,6 +2297,28 @@ mod tests {
         assert_eq!(found.file_name().unwrap(), WIDEVINE_LIB);
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a locally built Qt helper in SPOTCORE_TEST_QT_ENGINE"]
+    async fn branded_qt_helper_passes_identity_verification() {
+        let binary = std::env::var_os("SPOTCORE_TEST_QT_ENGINE").expect("Qt helper path required");
+        let root = scratch("branded-qt");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut host = HostLauncher::new()
+            .application_name("SpotDesk")
+            .helper_names(spotcore_core::HelperNames::for_app("spotdesk").unwrap())
+            .engine(BrowserEngine::Qt)
+            .host_path(PathBuf::from(binary))
+            .data_dir(&root)
+            .profile_dir(root.join("profile"))
+            .defer_navigation(true)
+            .spawn_configured()
+            .await
+            .unwrap();
+        assert_eq!(host.engine(), BrowserEngine::Qt);
+        host.shutdown().await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

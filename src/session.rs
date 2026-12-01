@@ -17,6 +17,15 @@ pub struct SpotCore {
     pub(crate) native_fallback: Option<Error>,
 }
 
+#[cfg(feature = "native")]
+pub(crate) struct NativeSetup<'a> {
+    pub name: Option<&'a str>,
+    pub allow_pairing: bool,
+    pub pairing_timeout: Duration,
+    pub progress: Option<&'a tokio::sync::watch::Sender<crate::NativeSetupStage>>,
+    pub helper_names: &'a crate::HelperNames,
+}
+
 impl SpotCore {
     /// Finds this session's player through its backend, independently of HTTP services.
     pub async fn local_device(&self) -> Result<Option<crate::web::Device>, Error> {
@@ -537,10 +546,21 @@ impl SpotCore {
         &mut self,
         credentials: crate::SoloistCredentials,
         paths: &crate::Paths,
-        name: Option<&str>,
-        allow_pairing: bool,
-        pairing_timeout: Duration,
+        setup: NativeSetup<'_>,
     ) {
+        let NativeSetup {
+            name,
+            allow_pairing,
+            pairing_timeout,
+            progress,
+            helper_names,
+        } = setup;
+        let report = |stage| {
+            if let Some(progress) = progress {
+                progress.send_replace(stage);
+            }
+        };
+        report(crate::NativeSetupStage::Starting);
         let result = async {
             let account = self.api.users().me().await?;
             if account.tier != crate::AccountTier::Premium {
@@ -552,12 +572,14 @@ impl SpotCore {
                 .api_key
                 .filter(|key| !key.trim().is_empty())
                 .ok_or(Error::InvalidInput("native API key is empty"))?;
-            let mut native = crate::native::NativeBackend::launch_as(
+            let mut native = crate::native::NativeBackend::launch_named(
                 key.clone(),
                 paths,
                 name.unwrap_or(crate::native::DEFAULT_DEVICE_NAME),
+                helper_names,
             )
             .await?;
+            report(crate::NativeSetupStage::Verifying);
             if let Err(error) =
                 authenticate_native(&self.api, &native, Duration::from_secs(10)).await
             {
@@ -569,19 +591,23 @@ impl SpotCore {
                     .unwrap_or(crate::native::DEFAULT_DEVICE_NAME)
                     .to_owned();
                 native.shutdown().await?;
-                let pairing = crate::native::NativeBackend::pair_with(
+                report(crate::NativeSetupStage::Pairing);
+                let pairing = crate::native::NativeBackend::pair_named(
                     key.clone(),
                     paths,
                     device_name,
                     pairing_timeout,
+                    helper_names,
                 )
                 .await;
-                native = crate::native::NativeBackend::launch_as(
+                native = crate::native::NativeBackend::launch_named(
                     key,
                     paths,
                     name.unwrap_or(crate::native::DEFAULT_DEVICE_NAME),
+                    helper_names,
                 )
                 .await?;
+                report(crate::NativeSetupStage::Verifying);
                 if let Err(verification) =
                     authenticate_native(&self.api, &native, Duration::from_secs(60)).await
                 {

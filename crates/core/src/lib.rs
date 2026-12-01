@@ -1,4 +1,6 @@
 //! Shared playback contract. No browser, audio, authentication, or UI dependencies.
+mod helpers;
+pub use helpers::HelperNames;
 mod models;
 pub mod paths;
 pub use models::*;
@@ -212,11 +214,16 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NoCompatibleEngine { attempts, .. } => write!(
-                f,
-                "no compatible browser engine ({} candidates rejected); inspect attempts and requirements",
-                attempts.len()
-            ),
+            Self::NoCompatibleEngine { attempts, requirements } => {
+                write!(f, "No compatible browser engine ({} candidates rejected).", attempts.len())?;
+                for attempt in attempts {
+                    write!(f, "\n{}: {}", attempt.engine, attempt.cause)?;
+                }
+                for requirement in requirements {
+                    write!(f, "\n{requirement}.")?;
+                }
+                Ok(())
+            },
             Self::FeatureUnavailable { feature, reason } => write!(f, "{feature}: {reason}"),
             Self::InvalidInput(message) => f.write_str(message),
             Self::AccountRestricted(message) => f.write_str(message),
@@ -259,6 +266,23 @@ pub trait Backend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejected_engines_display_the_reason_and_recovery_requirements() {
+        let error = Error::NoCompatibleEngine {
+            attempts: vec![EngineFailure {
+                engine: "Chromium".into(),
+                path: None,
+                cause: Box::new(Error::DrmUnavailable("Widevine missing".into())),
+            }],
+            requirements: vec!["Install a browser with Widevine and AAC".into()],
+        }
+        .to_string();
+        assert!(
+            error.contains("Chromium: Spotify Web playback DRM is unavailable: Widevine missing")
+        );
+        assert!(error.contains("Install a browser with Widevine and AAC"));
+    }
 
     #[test]
     fn on_commands_inherit_the_inner_capability() {

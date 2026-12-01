@@ -8,9 +8,9 @@ pub use spotcore_auth::{
 };
 pub use spotcore_core::{
     AudioQuality, Backend, BackendFuture, Capabilities, Command, Creator, CursorPage,
-    EngineFailure, Error, FeatureRestriction, Image, MediaItem, MediaKind, MediaMetadata, Page,
-    Paging, Paths, PlaybackEvent, PlaybackState, PlayerSnapshot, QualityReport, QualitySource,
-    Queue, QueueItem, RepeatMode, ShuffleMode,
+    EngineFailure, Error, FeatureRestriction, HelperNames, Image, MediaItem, MediaKind,
+    MediaMetadata, Page, Paging, Paths, PlaybackEvent, PlaybackState, PlayerSnapshot,
+    QualityReport, QualitySource, Queue, QueueItem, RepeatMode, ShuffleMode,
 };
 
 #[cfg(feature = "web")]
@@ -344,4 +344,13 @@ mod skip_tests {
         assert_eq!(skip_target(0, i64::MIN, None), 0);
         assert_eq!(skip_target(u64::MAX, -15_000, None), u64::MAX - 15_000);
     }
+}
+
+/// Native setup milestones; contains no credentials or account data.
+#[cfg(feature = "native")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeSetupStage {
+    Starting,
+    Pairing,
+    Verifying,
 }

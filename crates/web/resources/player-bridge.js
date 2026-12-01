@@ -440,8 +440,15 @@
   const announce = () => { if (services) { post({type: 'ready', version: VERSION}); if (!serviceOnly) { pushState(); pushQueue(); } } };
   window.Myspoti = {version: VERSION, serviceOnly, call, announce, methods: Object.keys(commands)};
   const started = Date.now();
+  let discoveryFailure = "Spotify platform was not found";
   const boot = () => {
-    try { services = resolveServices(); } catch (_) { services = null; }
+    try {
+      services = resolveServices();
+      if (!services) discoveryFailure = "Spotify platform or PlayerAPI is not ready";
+    } catch (error) {
+      services = null;
+      discoveryFailure = error instanceof Error ? error.message : "Spotify service discovery failed";
+    }
     if (services) {
       if (!serviceOnly) {
         const events = services.player.getEvents();
@@ -450,7 +457,7 @@
       }
       announce();
     } else if (Date.now() - started > READY_TIMEOUT_MS) {
-      post({type: 'error', error: 'player services not found; log in to Spotify Web Player'});
+      post({type: 'error', error: `Spotify player initialization timed out: ${discoveryFailure}. The page may require sign-in, may not have finished loading, or its service interface may have changed.`});
     } else { setTimeout(boot, 250); }
   };
   boot();

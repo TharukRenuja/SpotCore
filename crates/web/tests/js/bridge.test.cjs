@@ -179,3 +179,21 @@ vm.runInContext(source, context);
   assert.throws(()=>vm.runInNewContext(source, {location:{origin:'https://example.com'}}), /Spotify origin/);
   console.log('bridge runtime checks passed');
 })().catch(error=>{console.error(error); process.exitCode=1;});
+
+// Service-discovery failures must describe the failed stage, not assert a bad login.
+{
+  let now = 0;
+  let retry;
+  const output = [];
+  const broken = vm.createContext({
+    location: {origin: 'https://open.spotify.com'},
+    document: {getElementById: () => ({querySelectorAll: () => []})},
+    window: {__mspHostPost: json => output.push(JSON.parse(json))},
+    Date: {now: () => now}, setTimeout: fn => { retry = fn; },
+  });
+  vm.runInContext(source, broken);
+  now = 60001;
+  retry();
+  assert.match(output[0].error, /platform or PlayerAPI is not ready/);
+  assert.doesNotMatch(output[0].error, /log in to Spotify Web Player/);
+}

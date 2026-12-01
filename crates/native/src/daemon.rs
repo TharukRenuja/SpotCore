@@ -75,8 +75,9 @@ impl SoloistProcess {
         let ws_addr = format!("127.0.0.1:{}", port);
         let ws_url = format!("ws://{}", ws_addr);
 
-        let mut cmd = Command::new(&config.binary_path);
+        let mut cmd = daemon_command(&config.binary_path);
         // `--flag=value` keeps a value starting with `-` from parsing as a flag.
+        cmd.kill_on_drop(true);
         cmd.arg(format!("--device-name={}", config.device_name))
             .arg(format!("--api-key={}", config.api_key))
             .arg("--ws")
@@ -133,7 +134,7 @@ impl SoloistProcess {
             import_legacy_state(data_dir, cache_dir);
         }
 
-        let mut cmd = Command::new(&config.binary_path);
+        let mut cmd = daemon_command(&config.binary_path);
         cmd.kill_on_drop(true);
         cmd.arg(format!("--device-name={}", config.device_name))
             .arg(format!("--api-key={}", config.api_key))
@@ -182,6 +183,14 @@ impl Drop for SoloistProcess {
     fn drop(&mut self) {
         let _ = self.child.start_kill();
     }
+}
+
+fn daemon_command(binary: &std::path::Path) -> Command {
+    let mut cmd = Command::new(binary);
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW keeps background playback out of a console.
+    cmd.stdin(Stdio::null());
+    cmd
 }
 
 /// Undrained output pipes eventually block the daemon.
@@ -269,6 +278,48 @@ fn copy_missing(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cancelling_startup_kills_the_daemon_before_websocket_readiness() {
+        use std::os::unix::fs::PermissionsExt;
+        let root =
+            std::env::temp_dir().join(format!("spotcore-cancel-start-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let binary = root.join("daemon");
+        let pidfile = root.join("pid");
+        std::fs::write(
+            &binary,
+            format!(
+                "#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n",
+                pidfile.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let config = SoloistConfig::new(binary, "fixture-key", &spotcore_core::Paths::new(&root));
+        let startup = tokio::spawn(SoloistProcess::spawn(config));
+        let pid = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Ok(pid) = std::fs::read_to_string(&pidfile) {
+                    break pid;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        startup.abort();
+        assert!(matches!(startup.await, Err(error) if error.is_cancelled()));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while std::path::Path::new(&format!("/proc/{}", pid.trim())).exists() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("cancelled startup left a daemon running");
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     // Paired daemons exit on their own; an unpaired one is stopped by the deadline.
     #[cfg(unix)]

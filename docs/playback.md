@@ -167,7 +167,7 @@ Native repeat uses the web-assisted Connect control so context and track repeat 
 
 Native snapshots read duration from Soloist's decorated playback metadata and preserve context and volume. Once startup verifies a receiver in the account, the session binds its Connect device ID for subsequent activation and snapshots. Initial registration still requires an unambiguous device name in the account.
 
-Applications can set `application_name("My Music App")` on `AccountManager`, `SpotCoreBuilder` or `HostLauncher` to brand managed host processes and login windows. Rebuild the launcher and selected host to apply that branding. Executable filenames and profile storage identifiers remain stable.
+Applications can set `application_name("My Music App")` on `AccountManager`, `SpotCoreBuilder` or `HostLauncher` to brand managed host processes and login windows. Rebuild the launcher and selected host to apply that branding. Use `HelperNames::for_app` and `.helper_names(...)` to choose app-specific executable names; profile storage identifiers remain unchanged. Qt retains a stable CDP product identity for verification.
 
 ## Queue metadata and recovery
 

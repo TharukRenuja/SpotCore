@@ -174,10 +174,14 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<u8, &'static str> {
         );
         libc::signal(libc::SIGINT, interrupted as *const () as libc::sighandler_t);
     }
-    let mut child = Command::new(backend)
-        .args(backend_args)
-        .spawn()
-        .map_err(|_| "could not start backend")?;
+    let mut command = Command::new(backend);
+    command.args(backend_args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000); // CREATE_NO_WINDOW also covers console-based backends.
+    }
+    let mut child = command.spawn().map_err(|_| "could not start backend")?;
     #[cfg(windows)]
     let _job = match Job::attach(&child) {
         Ok(job) => job,

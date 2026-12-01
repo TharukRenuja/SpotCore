@@ -1,0 +1,27 @@
+#include <windows.h>
+
+1 VERSIONINFO
+ FILEVERSION 0,2,4,0
+ PRODUCTVERSION 0,2,4,0
+ FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+ FILEFLAGS 0
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE 0
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "@SPOTCORE_APP_NAME@ browser engine\0"
+            VALUE "ProductName", "@SPOTCORE_APP_NAME@\0"
+            VALUE "OriginalFilename", "@SPOTCORE_ENGINE_NAME@.exe\0"
+            VALUE "FileVersion", "0.2.4\0"
+            VALUE "ProductVersion", "0.2.4\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
