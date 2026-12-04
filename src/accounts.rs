@@ -291,6 +291,22 @@ impl AccountManager {
         self.open(profile, true, true, None).await
     }
 
+    fn verified_native_credentials(
+        &mut self,
+        profile: &mut AccountProfile,
+        tier: crate::AccountTier,
+    ) -> Option<crate::SoloistCredentials> {
+        if tier == crate::AccountTier::Free {
+            profile.prefer_native = Some(false);
+            self.prefer_native = false;
+        }
+        if self.prefer_native && tier == crate::AccountTier::Premium {
+            profile.soloist.clone()
+        } else {
+            None
+        }
+    }
+
     async fn open(
         &mut self,
         mut profile: AccountProfile,
@@ -335,12 +351,6 @@ impl AccountManager {
         if !login && let Some(cookie) = profile.web.as_ref().and_then(|web| web.sp_dc.as_ref()) {
             builder = builder.session_cookie(cookie);
         }
-        #[cfg(feature = "native")]
-        if self.prefer_native
-            && let Some(credentials) = profile.soloist.clone()
-        {
-            builder = builder.with_native_credentials(credentials);
-        }
         let mut services = services;
         let (session, verified_account) = if let Some(_cookie) = profile
             .web
@@ -356,23 +366,16 @@ impl AccountManager {
                 )?,
             };
             services = Some(api.clone());
-            let verification_api = api.clone();
-            let (verification, startup) = tokio::join!(
-                async { verification_api.users().me().await },
-                builder.clone().launch_with_services(api),
-            );
-            let mut session = startup?;
-            let verified = verification.and_then(|account| {
-                verify_identity(&profile.canonical_username, &account.username)?;
-                Ok(account)
-            });
-            let account = match verified {
-                Ok(account) => account,
-                Err(error) => {
-                    session.shutdown_owned().await?;
-                    return Err(error);
-                }
-            };
+            let account = api.users().me().await?;
+            verify_identity(&profile.canonical_username, &account.username)?;
+            let credentials = self.verified_native_credentials(&mut profile, account.tier);
+            #[cfg(feature = "native")]
+            if let Some(credentials) = credentials {
+                builder = builder.with_native_credentials(credentials);
+            }
+            #[cfg(not(feature = "native"))]
+            let _ = credentials;
+            let session = builder.clone().launch_with_services(api).await?;
             (session, Some(account))
         } else {
             (
@@ -389,6 +392,13 @@ impl AccountManager {
                 None => session.users().me().await?,
             };
             verify_identity(&profile.canonical_username, &account.username)?;
+            let credentials = self.verified_native_credentials(&mut profile, account.tier);
+            #[cfg(feature = "native")]
+            if let Some(credentials) = credentials {
+                builder = builder.with_native_credentials(credentials);
+            }
+            #[cfg(not(feature = "native"))]
+            let _ = credentials;
             if let Some(api) = &services
                 && let Ok(credentials) = api.web_credentials().await
             {
@@ -403,7 +413,10 @@ impl AccountManager {
                 profile.web = Some(api.web_credentials().await.unwrap_or(credentials));
                 let use_http = self.role == crate::BrowserRole::Services;
                 #[cfg(feature = "native")]
-                let use_http = use_http || (self.prefer_native && profile.soloist.is_some());
+                let use_http = use_http
+                    || (self.prefer_native
+                        && account.tier == crate::AccountTier::Premium
+                        && profile.soloist.is_some());
                 if use_http {
                     // Retire the old Web receiver before registering Soloist with the same name.
                     session.shutdown_owned().await?;
@@ -440,6 +453,7 @@ impl AccountManager {
             }
             #[cfg(feature = "native")]
             if self.prefer_native
+                && account.tier == crate::AccountTier::Premium
                 && verify_before_native
                 && let Some(credentials) = profile.soloist.clone()
             {
@@ -605,6 +619,47 @@ mod tests {
         drop(manager);
         // Dropping before the first poll must not open a window or write an account.
         drop(authentication);
+    }
+
+    #[test]
+    fn verified_free_tier_disables_native_without_deleting_the_key() {
+        let paths = Paths::new(std::env::temp_dir().join("spotcore-free-native-preference"));
+        let mut manager = AccountManager::new(paths).unwrap();
+        let mut profile = AccountProfile::new("test-user");
+        profile.tier = Some(crate::AccountTier::Premium);
+        profile.prefer_native = Some(true);
+        profile.soloist = Some(crate::SoloistCredentials {
+            api_key: Some("saved-key".into()),
+        });
+        assert!(
+            manager
+                .verified_native_credentials(&mut profile, crate::AccountTier::Unknown)
+                .is_none()
+        );
+        assert_eq!(profile.prefer_native, Some(true));
+        assert!(manager.prefer_native);
+        assert!(
+            manager
+                .verified_native_credentials(&mut profile, crate::AccountTier::Premium)
+                .is_some()
+        );
+        assert!(
+            manager
+                .verified_native_credentials(&mut profile, crate::AccountTier::Free)
+                .is_none()
+        );
+        assert_eq!(profile.prefer_native, Some(false));
+        assert!(!manager.prefer_native);
+        assert_eq!(
+            profile.soloist.as_ref().unwrap().api_key.as_deref(),
+            Some("saved-key")
+        );
+        assert!(
+            manager
+                .verified_native_credentials(&mut profile, crate::AccountTier::Premium)
+                .is_none(),
+            "renewal must not override the saved Web preference"
+        );
     }
 
     struct MissingVault;
