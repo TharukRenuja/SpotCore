@@ -1538,24 +1538,29 @@ async fn wait_for_login<T>(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10 * 60);
     let mut failures = 0;
     loop {
-        let attempt = async {
-            match cdp.session_cookie().await {
-                Ok(cookie) => Ok(Some(verify(cookie).await)),
-                Err(Error::NotAuthenticated) => Ok(None),
-                Err(error) => Err(error),
-            }
-        };
-        let result = tokio::select! {
+        let cookie = tokio::select! {
             _ = child.wait() => return Err(Error::NotAuthenticated),
-            _ = cdp.closed() => return Err(Error::NotAuthenticated),
+            _ = cdp.closed() => return Err(Error::Disconnected),
             _ = tokio::time::sleep_until(deadline) => return Err(Error::Backend("The sign-in window timed out. Try signing in again.".into())),
-            result = tokio::time::timeout(Duration::from_secs(10), attempt) => result.unwrap_or(Err(Error::Timeout)),
+            result = tokio::time::timeout(Duration::from_secs(10), cdp.session_cookie()) => result,
+        };
+        let result = match cookie {
+            Ok(Ok(cookie)) => {
+                tokio::select! {
+                    _ = child.wait() => return Err(Error::NotAuthenticated),
+                    _ = cdp.closed() => return Err(Error::Disconnected),
+                    _ = tokio::time::sleep_until(deadline) => return Err(Error::Backend("The sign-in window timed out. Try signing in again.".into())),
+                    result = tokio::time::timeout(Duration::from_secs(60), verify(cookie)) => Some(result.unwrap_or(Err(Error::Timeout))),
+                }
+            }
+            Ok(Err(Error::Disconnected)) => return Err(Error::Disconnected),
+            // Redirects can temporarily prevent reading cookies before sign-in finishes.
+            Ok(Err(_)) | Err(_) => None,
         };
         match result {
-            Ok(Some(Ok(value))) => return Ok(value),
-            Ok(None) => {}
-            Err(Error::Disconnected) => return Err(Error::NotAuthenticated),
-            Ok(Some(Err(error))) | Err(error) => {
+            Some(Ok(value)) => return Ok(value),
+            None => {}
+            Some(Err(error)) => {
                 failures += 1;
                 if failures >= 3 {
                     return Err(Error::Backend(format!(
@@ -1566,7 +1571,7 @@ async fn wait_for_login<T>(
         }
         tokio::select! {
             _ = child.wait() => return Err(Error::NotAuthenticated),
-            _ = cdp.closed() => return Err(Error::NotAuthenticated),
+            _ = cdp.closed() => return Err(Error::Disconnected),
             _ = tokio::time::sleep(Duration::from_secs(2)) => {},
         }
     }
@@ -1609,6 +1614,14 @@ mod tests {
     async fn login_protocol(
         log: std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>,
     ) -> crate::cdp::Cdp {
+        login_protocol_with_cookie_failures(log, 0).await
+    }
+
+    #[cfg(unix)]
+    async fn login_protocol_with_cookie_failures(
+        log: std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>,
+        mut failures: usize,
+    ) -> crate::cdp::Cdp {
         use futures_util::{SinkExt, StreamExt};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio_tungstenite::tungstenite::Message;
@@ -1638,6 +1651,18 @@ mod tests {
                 let packet: serde_json::Value = serde_json::from_str(&text).unwrap();
                 if packet["method"] == "Browser.close" {
                     log.lock().unwrap().push("close");
+                }
+                if packet["method"] == "Network.getCookies" && failures > 0 {
+                    failures -= 1;
+                    let reply = serde_json::json!({"id":packet["id"],"error":{"code":-32000,"message":"navigation in progress"}});
+                    if socket
+                        .send(Message::Text(reply.to_string().into()))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
                 }
                 let result = if packet["method"] == "Network.getCookies" {
                     serde_json::json!({"cookies":[{"name":"sp_dc","domain":".spotify.com","value":"test-cookie"}]})
@@ -1734,8 +1759,57 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(2), verification),
             close
         );
-        assert!(matches!(result.unwrap(), Err(Error::NotAuthenticated)));
+        assert!(matches!(result.unwrap(), Err(Error::Disconnected)));
         assert!(child.try_wait().unwrap().is_none());
+        child.kill().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn login_verification_can_take_longer_than_cookie_read_timeout() {
+        let cdp = login_protocol(Default::default()).await;
+        let mut child = Command::new("sleep")
+            .arg("60")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut attempts = 0;
+        let result = tokio::time::timeout(
+            Duration::from_secs(15),
+            wait_for_login(&mut child, &cdp, async |_| {
+                attempts += 1;
+                tokio::time::sleep(Duration::from_secs(11)).await;
+                Ok::<_, Error>(())
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_ok());
+        assert_eq!(attempts, 1);
+        child.kill().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn interactive_cookie_failures_do_not_consume_verification_retries() {
+        let cdp = login_protocol_with_cookie_failures(Default::default(), 3).await;
+        let mut child = Command::new("sleep")
+            .arg("60")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut attempts = 0;
+        let result = tokio::time::timeout(
+            Duration::from_secs(9),
+            wait_for_login(&mut child, &cdp, async |_| {
+                attempts += 1;
+                Ok::<_, Error>(())
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_ok());
+        assert_eq!(attempts, 1);
         child.kill().await.unwrap();
     }
 
