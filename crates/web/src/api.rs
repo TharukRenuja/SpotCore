@@ -59,7 +59,6 @@ fn save_cached_operations(path: &Path, ops: &Operations) {
 type CachedMedia = (std::time::Instant, Option<spotcore_core::MediaItem>);
 
 struct Inner {
-    browser: Option<Browser>,
     session: Option<WebSession>,
     cookie: Option<crate::cookie::CookieSession>,
     operations: RwLock<Operations>,
@@ -81,6 +80,7 @@ struct Inner {
 #[derive(Clone)]
 pub struct Api {
     inner: Arc<Inner>,
+    browser: Option<Browser>,
 }
 impl Api {
     pub fn new(browser: Browser) -> Result<Self, Error> {
@@ -177,8 +177,8 @@ impl Api {
             }
         }
         Ok(Self {
+            browser,
             inner: Arc::new(Inner {
-                browser,
                 session,
                 cookie: None,
                 operations: RwLock::new(ops),
@@ -234,13 +234,22 @@ impl Api {
     pub async fn connect_with_paths(endpoint: &str, paths: &Paths) -> Result<Self, Error> {
         Self::with_paths(Browser::connect(endpoint).await?, paths)
     }
+    /// Reattaches to the same browser without reloading, transferring playback, or losing shared domain state.
+    pub async fn reconnect_browser(&self) -> Result<Self, Error> {
+        let browser = self.browser()?.reattach().await?;
+        Ok(Self {
+            inner: self.inner.clone(),
+            browser: Some(browser),
+        })
+    }
+
     /// Checks whether GraphQL operation hashes are cached locally on disk.
     pub fn has_cached_operations(&self) -> bool {
         self.inner.cache.is_file()
     }
     /// Returns Unsupported for an HTTP-only client.
     pub fn browser(&self) -> Result<&Browser, Error> {
-        self.inner.browser.as_ref().ok_or(Error::Unsupported)
+        self.browser.as_ref().ok_or(Error::Unsupported)
     }
 
     pub(crate) async fn invalidate_session(&self, rejected: &str) {
@@ -290,7 +299,7 @@ impl Api {
             .and_then(|held| held.clone())
     }
     pub(crate) fn session_epoch(&self) -> Option<u64> {
-        self.inner.browser.as_ref().map(Browser::session_epoch)
+        self.browser.as_ref().map(Browser::session_epoch)
     }
     pub fn operations(&self) -> Result<Operations, Error> {
         self.inner
@@ -315,7 +324,7 @@ impl Api {
     /// Discovers hashes from public player assets, or running scripts for browser sessions.
     /// Merges recovered definitions into the active table and its cache.
     pub async fn refresh_operations(&self) -> Result<usize, Error> {
-        if self.inner.browser.is_none() {
+        if self.browser.is_none() {
             let discovered = crate::assets::PlayerAssets::load()
                 .await?
                 .discover()
@@ -396,7 +405,7 @@ impl Api {
         }
     }
     pub async fn call(&self, method: &str, args: Value) -> Result<Value, Error> {
-        if self.inner.browser.is_none() {
+        if self.browser.is_none() {
             return crate::connect::call(self, method, args).await;
         }
         self.browser()?.call(method, args).await
@@ -424,7 +433,7 @@ impl Api {
         }
         // Constructing the browser SocialConnect service can activate a session.
         // All Jam helpers stay on direct services, including invitation reads.
-        let result = if self.inner.browser.is_none() || service == "SocialConnectAPI" {
+        let result = if self.browser.is_none() || service == "SocialConnectAPI" {
             crate::direct::service(self, service, method, &args).await
         } else {
             self.call(
@@ -510,7 +519,7 @@ impl Api {
         operation: &Operation,
         variables: Value,
     ) -> Result<Value, Error> {
-        if self.inner.browser.is_some() {
+        if self.browser.is_some() {
             self.call("gql.query", json!({"name":name,"hash":operation.hash,"operation":operation.kind,"variables":variables})).await
         } else {
             let payload = json!({

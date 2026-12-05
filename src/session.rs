@@ -467,7 +467,25 @@ impl SpotCore {
         Ok(self.api.queues().snapshot().await?.queue)
     }
     pub async fn refresh_state(&mut self) -> Result<Option<PlayerSnapshot>, Error> {
-        self.player.refresh_state().await
+        let result = self.player.refresh_state().await;
+        if self.playback_mode() == PlaybackMode::Web
+            && self.api.browser().is_ok()
+            && (matches!(result, Err(Error::Disconnected))
+                || self.api.browser().is_ok_and(|browser| !browser.is_ready()))
+        {
+            let api = self.api.reconnect_browser().await?;
+            let role = self.player.backend().web.role();
+            let quality = self.player.backend().web.quality();
+            let web = WebBackend::with_role(api.clone(), role).await?;
+            self.player.backend_mut().web = web;
+            self.player.backend_mut().snapshot = None;
+            self.api = api;
+            if quality != AudioQuality::Auto {
+                let _ = self.set_quality(quality).await;
+            }
+            return self.player.refresh_state().await;
+        }
+        result
     }
     pub async fn set_quality(&mut self, quality: AudioQuality) -> Result<AppliedQuality, Error> {
         self.player.backend_mut().apply_quality(quality).await

@@ -582,3 +582,54 @@ async fn typed_browsing_uses_existing_queries_and_preserves_request_parameters()
         serde_json::json!({"offset":3,"limit":2})
     );
 }
+
+#[tokio::test]
+async fn disconnected_browser_reattaches_without_navigation_or_replaying_writes() {
+    let mock = MockBrowser::start().await;
+    let api = Api::connect(&mock.endpoint).await.unwrap();
+    mock.control.send(Control::Disconnect).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while api.browser().unwrap().is_ready() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(api.local_playback_state().await.is_err());
+    mock.calls.lock().unwrap().clear();
+    mock.protocol.lock().unwrap().clear();
+    let recovered = tokio::time::timeout(Duration::from_secs(2), api.reconnect_browser())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        recovered
+            .local_playback_state()
+            .await
+            .unwrap()
+            .unwrap()
+            .track
+            .unwrap()
+            .uri,
+        TRACK
+    );
+    assert!(
+        !mock
+            .protocol
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(method, _)| matches!(method.as_str(), "Page.reload" | "Page.navigate"))
+    );
+    assert!(
+        !mock
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(method, _)| matches!(
+                method.as_str(),
+                "player.play" | "player.resume" | "player.next" | "player.transfer"
+            ))
+    );
+}

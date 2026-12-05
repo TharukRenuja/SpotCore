@@ -85,6 +85,10 @@ impl WebBackend {
         }
         Ok(backend)
     }
+    pub fn quality(&self) -> AudioQuality {
+        self.quality
+    }
+
     pub fn role(&self) -> BrowserRole {
         self.role
     }

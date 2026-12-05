@@ -13,6 +13,7 @@ pub const TRACK: &str = "spotify:track:4uLU6hMCjMI75M1A2tKUQC";
 pub enum Control {
     Event(Value),
     Close,
+    Disconnect,
     Reload,
 }
 pub struct MockBrowser {
@@ -109,6 +110,11 @@ impl MockBrowser {
                     },
                     command=rx.recv()=>match command {
                         Some(Control::Close)|None=>{let _=ws.close(None).await;break;},
+                        Some(Control::Disconnect)=>{
+                            let _=ws.close(None).await;
+                            let (stream,_)=listener.accept().await.unwrap();
+                            ws=accept_async(stream).await.unwrap();
+                        },
                         Some(Control::Event(event))=>{if event["method"]=="Runtime.bindingCalled" && let Some(payload)=event["params"]["payload"].as_str() && let Ok(message)=serde_json::from_str::<Value>(payload) && message["type"]=="state" {current_state=message["state"].clone();}ws.send(Message::Text(event.to_string().into())).await.unwrap();},
                         Some(Control::Reload)=>{
                             ws.send(Message::Text(json!({"method":"Runtime.executionContextsCleared"}).to_string().into())).await.unwrap();

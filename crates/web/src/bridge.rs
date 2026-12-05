@@ -32,6 +32,7 @@ struct Inner {
     minimal: Arc<AtomicBool>,
     endpoint: String,
     target_id: Option<String>,
+    role: crate::BrowserRole,
 }
 impl Drop for Inner {
     fn drop(&mut self) {
@@ -126,7 +127,21 @@ impl Browser {
         let minimal_task = minimal.clone();
         let task = tokio::spawn(async move {
             let mut current = Status::default();
-            while let Ok(packet) = incoming.recv().await {
+            loop {
+                let packet = match incoming.recv().await {
+                    Ok(packet) => packet,
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        log::warn!(
+                            "Browser bridge missed {skipped} events; requesting session recovery"
+                        );
+                        current.ready = false;
+                        current.error = Some("browser event stream needs resynchronization".into());
+                        status_tx.send_replace(current.clone());
+                        let _ = output.send(BrowserEvent::SessionChanged);
+                        continue;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                };
                 let params = &packet["params"];
                 match packet["method"].as_str() {
                     Some("Fetch.requestPaused") => {
@@ -261,6 +276,7 @@ impl Browser {
                 minimal: minimal.clone(),
                 endpoint: endpoint.to_owned(),
                 target_id: target_id.map(str::to_owned),
+                role,
             }),
         };
         browser.inner.cdp.request("Page.enable", json!({})).await?;
@@ -376,6 +392,24 @@ impl Browser {
             .request("Browser.close", json!({}))
             .await
             .map(|_| ())
+    }
+
+    pub(crate) async fn reattach(&self) -> Result<Self, Error> {
+        let browser = Self::attach_role(
+            &self.inner.endpoint,
+            self.inner.target_id.as_deref(),
+            WebPlayerOptions {
+                minimal_ui: false,
+                device_name: None,
+            },
+            self.inner.role,
+        )
+        .await?;
+        browser.inner.minimal.store(
+            self.inner.minimal.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        Ok(browser)
     }
 
     pub fn is_ready(&self) -> bool {
