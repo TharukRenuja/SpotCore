@@ -224,6 +224,7 @@ async fn web_only_commands_reach_the_page() {
     assert_eq!(
         player.audio_info().await.unwrap(),
         spotcore_web::AudioInfo {
+            sample_rate_hz: None,
             bitrate: 256_000,
             mime: "audio/aac".into(),
             level: "very_high".into(),

@@ -16,7 +16,7 @@ Some methods return typed models. Others return raw `serde_json::Value`. Raw res
 | `QueueItem` | Exact `uri` + `uid` pair for queue mutation |
 | `AppliedQuality` | `requested`, `effective`, `lossless_available`. Describes preference/readback, not audio measurement |
 | `DrmSupport` | `widevine`, `aac`, optional `error`. `require_playback()` rejects insufficient capability |
-| `AudioInfo` | Web-reported `bitrate` (0 means unknown), `mime` and `level` |
+| `AudioInfo` | Web-reported `bitrate` (0 means unknown), `mime`, `level` and optional `sampleRateHz` (`sample_rate_hz` in Rust; Hz from the current MP4 AAC stream header) |
 
 `MediaKind` does not have a separate audiobook variant. Spoken-audio entities use Spotify’s show/episode representation where available. Non-exhaustive enums need a fallback match arm. Ads are represented as `MediaKind::Ad`. They are not silently removed.
 

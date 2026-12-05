@@ -39,6 +39,9 @@ impl DrmSupport {
 pub struct AudioInfo {
     /// Bits per second, 0 when unknown.
     pub bitrate: u64,
+    /// Sample rate from the current stream header, in Hz; unknown when unavailable.
+    #[serde(default, rename = "sampleRateHz")]
+    pub sample_rate_hz: Option<u32>,
     /// MIME type and codecs.
     pub mime: String,
     /// The level the page holds, e.g. `very_high`.

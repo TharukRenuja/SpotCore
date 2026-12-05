@@ -218,6 +218,40 @@
     return [...media];
   };
 
+  // AudioSampleEntry stores the stream rate as 16.16 Hz, including encrypted AAC entries.
+  const mp4SampleRate = buffer => {
+    if (!(buffer instanceof ArrayBuffer) && !ArrayBuffer.isView(buffer)) return null;
+    const bytes = buffer instanceof ArrayBuffer ? new Uint8Array(buffer)
+      : new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const read = (start, end, depth) => {
+      if (depth > 8) return null;
+      for (let at = start; at + 8 <= end;) {
+        let size = view.getUint32(at), header = 8;
+        const type = String.fromCharCode(...bytes.subarray(at + 4, at + 8));
+        if (size === 1) {
+          if (at + 16 > end || view.getUint32(at + 8) !== 0) return null;
+          size = view.getUint32(at + 12); header = 16;
+        } else if (size === 0) { size = end - at; }
+        if (size < header || size > end - at) return null;
+        const body = at + header, limit = at + size;
+        if ((type === 'mp4a' || type === 'enca') && limit - body >= 28 && view.getUint16(body + 8) <= 1) {
+          const rate = view.getUint32(body + 24) / 65536;
+          if (Number.isInteger(rate) && rate > 0) return rate;
+        }
+        if (['moov', 'trak', 'mdia', 'minf', 'stbl', 'stsd'].includes(type)) {
+          const children = body + (type === 'stsd' ? 8 : 0);
+          if (children > limit) return null;
+          const rate = read(children, limit, depth + 1);
+          if (rate !== null) return rate;
+        }
+        at = limit;
+      }
+      return null;
+    };
+    return read(0, bytes.byteLength, 0);
+  };
+
   const commands = {
     'bridge.version': () => VERSION,
     'media.state': async () => (await playerMedia()).map(el => ({paused:el.paused,muted:el.muted,volume:el.volume,currentTime:el.currentTime,readyState:el.readyState,networkState:el.networkState,ended:el.ended,hasKeys:!!el.mediaKeys,errorCode:el.error?.code || null})),
@@ -281,6 +315,7 @@
       const content = player && player._currentContent;
       return {
         bitrate: content && content._bitrate || 0,
+        sampleRateHz: mp4SampleRate(content?._initSegment?.bufferSet?.audio?.buffer),
         mime: content && content._mimeType || '',
         level: player && player._preferredMediaPlaybackQuality && player._preferredMediaPlaybackQuality.audio || '',
       };

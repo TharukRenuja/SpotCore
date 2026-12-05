@@ -58,6 +58,30 @@ vm.runInContext(source, context);
   assert.equal(info.bitrate, 256000);
   assert.equal(info.mime, 'audio/aac');
   assert.equal(info.level, 'very_high');
+  assert.equal(info.sampleRateHz, null);
+  const content = (await streamer._playerPromise)._currentContent;
+  const box = (type, payload) => {
+    const result = Buffer.alloc(8 + payload.length);
+    result.writeUInt32BE(result.length); result.write(type, 4); payload.copy(result, 8);
+    return result;
+  };
+  for (const type of ['mp4a', 'enca']) {
+    for (const rate of [44100, 48000]) {
+      const entry = Buffer.alloc(28); entry.writeUInt32BE(rate * 65536, 24);
+      const entries = Buffer.alloc(8); entries.writeUInt32BE(1, 4);
+      const init = box('moov', box('stsd', Buffer.concat([entries, box(type, entry)])));
+      content._initSegment = {bufferSet: {audio: {buffer: init}}};
+      assert.equal((await bridge.call(null, 'player.audioInfo', {})).sampleRateHz, rate);
+      content._initSegment.bufferSet.audio.buffer = init.subarray(0, init.length - 1);
+      assert.equal((await bridge.call(null, 'player.audioInfo', {})).sampleRateHz, null);
+    }
+  }
+  for (const buffer of [null, Buffer.alloc(0), Buffer.from([0,0,0,1,109,111,111,118])]) {
+    content._initSegment = {bufferSet: {audio: {buffer}}};
+    assert.equal((await bridge.call(null, 'player.audioInfo', {})).sampleRateHz, null);
+  }
+  delete content._initSegment;
+
   assert.equal(await bridge.call(null, 'player.setDeviceName', {name:'SpotCore'}), true);
   assert.equal(calls.at(-1), 'name:SpotCore');
   state.context = {uri:'spotify:playlist:test'};
