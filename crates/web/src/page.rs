@@ -1,6 +1,7 @@
 use crate::cdp::Cdp;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
+use spotcore_core::Error;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Browser-side playback behavior. Existing-tab attachment never opts into a reload implicitly.
@@ -20,66 +21,103 @@ impl Default for WebPlayerOptions {
     }
 }
 
-pub(crate) fn minimal_script(source: &str) -> Option<String> {
-    // shortcut: unknown bootstrap structure keeps the full UI; tolerate only the factory's minified name.
-    const PREFIX: &str = "let o=await ";
-    const SUFFIX: &str = "(),l=o.getFeatureFlags(),u=o.getRegistry()";
-    let mut matches = source.match_indices(SUFFIX);
-    let (end, _) = matches.next()?;
-    if matches.next().is_some() {
-        return None;
-    }
-    let start = source[..end].rfind(PREFIX)?;
-    let factory = &source[start + PREFIX.len()..end];
-    if factory.is_empty()
-        || factory.len() > 32
-        || !factory.bytes().enumerate().all(|(index, byte)| {
+fn identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 32
+        && value.bytes().enumerate().all(|(index, byte)| {
             byte.is_ascii_alphabetic()
                 || byte == b'_'
                 || byte == b'$'
                 || (index > 0 && byte.is_ascii_digit())
         })
+}
+
+pub(crate) fn minimal_script(source: &str) -> Option<String> {
+    const FLAGS: &str = ".getFeatureFlags(),";
+    const REGISTRY: &str = ".getRegistry()";
+    let mut matches = source.match_indices(FLAGS);
+    let (flags, _) = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    let start = source[..flags].rfind("let ")?;
+    let (platform, initialization) = source[start + 4..flags].split_once("=await ")?;
+    let (factory, feature_binding) = initialization.split_once("(),")?;
+    let (features, owner) = feature_binding.split_once('=')?;
+    if ![platform, factory, features].into_iter().all(identifier) || owner != platform {
+        return None;
+    }
+    let tail = &source[flags + FLAGS.len()..];
+    let (registry_binding, _) = tail.split_once(REGISTRY)?;
+    let (registry, owner) = registry_binding.split_once('=')?;
+    if !identifier(registry)
+        || owner != platform
+        || platform == features
+        || platform == registry
+        || features == registry
     {
         return None;
     }
-    let marker = &source[start..end + SUFFIX.len()];
-    Some(source.replacen(marker, &format!("let o=await {factory}();window.__spotcorePlatform=o;return;let l=o.getFeatureFlags(),u=o.getRegistry()"), 1))
+    let end = flags + FLAGS.len() + registry_binding.len() + REGISTRY.len();
+    let replacement = format!(
+        "let {platform}=await {factory}();window.__spotcorePlatform={platform};return;let {features}={platform}.getFeatureFlags(),{registry}={platform}.getRegistry()"
+    );
+    let mut rewritten = String::with_capacity(source.len() + replacement.len());
+    rewritten.push_str(&source[..start]);
+    rewritten.push_str(&replacement);
+    rewritten.push_str(&source[end..]);
+    Some(rewritten)
 }
 
-pub(crate) async fn intercept(cdp: &Cdp, params: &Value, minimal: &AtomicBool) {
+pub(crate) async fn intercept(cdp: &Cdp, params: &Value, minimal: &AtomicBool) -> bool {
     let Some(id) = params["requestId"].as_str() else {
-        return;
+        return false;
     };
     let mut large = false;
     let result = async {
-        if !params["responseStatusCode"].as_u64().is_some_and(|n| (200..300).contains(&n)) { return None; }
-        let response = cdp.request("Fetch.getResponseBody", json!({"requestId":id})).await.ok()?;
-        let body = response["body"].as_str()?;
-        let bytes = if response["base64Encoded"] == true { STANDARD.decode(body).ok()? } else { body.as_bytes().to_vec() };
-        large = bytes.len() > 1024 * 1024;
-        let source = String::from_utf8(bytes).ok()?;
-        let url = url::Url::parse(params["request"]["url"].as_str()?).ok()?;
+        let url = params["request"]["url"].as_str().and_then(|url| url::Url::parse(url).ok())
+            .ok_or(Error::InvalidInput("invalid intercepted Web player URL"))?;
         if url.scheme() != "https"
             || !url.host_str().is_some_and(|h| h.ends_with(".spotifycdn.com"))
             || !url.path().starts_with("/cdn/build/web-player/web-player.")
             || !minimal.load(Ordering::Relaxed)
         {
-            return None;
+            return Err(Error::InvalidInput("intercepted request is not an eligible Web player bundle"));
         }
-        let output = minimal_script(&source)?;
-        let headers: Vec<Value> = params["responseHeaders"].as_array()?.iter().filter(|h| {
-            !h["name"].as_str().is_some_and(|n| ["content-length", "content-encoding", "etag"].iter().any(|k| n.eq_ignore_ascii_case(k)))
-        }).cloned().collect();
-        cdp.request("Fetch.fulfillRequest", json!({"requestId":id,"responseCode":params["responseStatusCode"],"responseHeaders":headers,"body":STANDARD.encode(output)})).await.ok()
+        let status = params["responseStatusCode"].as_u64().filter(|n| (200..300).contains(n))
+            .ok_or(Error::Backend("Web player bundle response was not successful".into()))?;
+        let response = cdp.request("Fetch.getResponseBody", json!({"requestId":id})).await?;
+        let body = response["body"].as_str().ok_or(Error::Backend("Web player bundle body is missing".into()))?;
+        let bytes = if response["base64Encoded"] == true {
+            STANDARD.decode(body).map_err(|_| Error::Backend("Web player bundle encoding is invalid".into()))?
+        } else { body.as_bytes().to_vec() };
+        large = bytes.len() > 1024 * 1024;
+        let source = String::from_utf8(bytes).map_err(|_| Error::Backend("Web player bundle is not UTF-8".into()))?;
+        let output = minimal_script(&source).ok_or(Error::Backend("Spotify Web player bootstrap is not recognized".into()))?;
+        let headers: Vec<Value> = params["responseHeaders"].as_array()
+            .ok_or(Error::Backend("Web player response headers are missing".into()))?
+            .iter().filter(|h| {
+                !h["name"].as_str().is_some_and(|n| ["content-length", "content-encoding", "etag"].iter().any(|k| n.eq_ignore_ascii_case(k)))
+            }).cloned().collect();
+        cdp.request("Fetch.fulfillRequest", json!({"requestId":id,"responseCode":status,"responseHeaders":headers,"body":STANDARD.encode(output)})).await?;
+        Ok::<_, Error>(())
     }.await;
-    if result.is_none() {
-        let _ = cdp
+    let applied = result.is_ok();
+    if let Err(error) = result {
+        log::warn!(
+            "Minimal Web player rewrite was not applied: {error}; retaining the full player UI"
+        );
+        if let Err(error) = cdp
             .request("Fetch.continueRequest", json!({"requestId":id}))
-            .await;
+            .await
+        {
+            log::warn!("Could not resume the original Web player bundle: {error}");
+        }
     }
     if large {
         release_bundle_buffers();
     }
+    applied
 }
 
 pub(crate) fn release_bundle_buffers() {
@@ -121,14 +159,19 @@ pub(crate) async fn optimized_navigation(
         patcher.request("Page.enable", json!({})).await?;
         patcher.request("Fetch.enable", json!({"patterns":[{"urlPattern":"*cdn/build/web-player/web-player.*.js","requestStage":"Response"}]})).await?;
         navigate(cdp).await?;
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        let patched = tokio::time::timeout(std::time::Duration::from_secs(15), async {
             while let Ok(packet) = events.recv().await {
                 if packet["method"] == "Fetch.requestPaused" {
-                    intercept(&patcher, &packet["params"], minimal).await;
-                    break;
+                    return intercept(&patcher, &packet["params"], minimal).await;
                 }
             }
+            false
         }).await;
+        match patched {
+            Ok(true) => log::debug!("Minimal Web player bundle rewrite applied"),
+            Ok(false) => log::warn!("Minimal Web player navigation continued without a rewritten bundle"),
+            Err(_) => log::warn!("Minimal Web player bundle interception timed out; retaining the full player UI"),
+        }
         Ok(())
     }.await;
     let _ = patcher.request("Fetch.disable", json!({})).await;
@@ -140,6 +183,37 @@ pub(crate) async fn optimized_navigation(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn current_bootstrap_with_renamed_platform_is_minimized() {
+        let source = "async function bootstrap(){let s=await I4(),l=s.getFeatureFlags(),u=s.getRegistry(),E=s.getSession(),v=s.getHistory();startUI(s)}";
+        let rewritten = minimal_script(source).expect("current Spotify bootstrap must match");
+        assert!(rewritten.contains("let s=await I4();window.__spotcorePlatform=s;return;let l=s.getFeatureFlags(),u=s.getRegistry(),E=s.getSession()"));
+    }
+
+    #[test]
+    fn renamed_bindings_require_the_same_platform_and_simple_identifiers() {
+        let source = "let platform_2=await $factory(),flags_3=platform_2.getFeatureFlags(),registry_4=platform_2.getRegistry(),rest=platform_2.getSession();";
+        assert!(
+            minimal_script(source)
+                .unwrap()
+                .contains("window.__spotcorePlatform=platform_2;return;")
+        );
+        for source in [
+            "let s=await I4(),l=o.getFeatureFlags(),u=s.getRegistry();",
+            "let s=await I4(),l=s.getFeatureFlags(),u=o.getRegistry();",
+            "let s=await I4(),s=s.getFeatureFlags(),u=s.getRegistry();",
+            "let s=await I4(),l=s.getFeatureFlags(),l=s.getRegistry();",
+            "let s=await obj.factory(),l=s.getFeatureFlags(),u=s.getRegistry();",
+            "let s=await I4(),l=s.getFeatureFlags(),u=evil();s.getRegistry();",
+        ] {
+            assert!(
+                minimal_script(source).is_none(),
+                "must not rewrite {source}"
+            );
+        }
+        assert!(minimal_script(&source.repeat(2)).is_none());
+    }
+
     #[test]
     fn unknown_or_ambiguous_bootstrap_is_unchanged() {
         assert!(minimal_script("new Spotify build").is_none());

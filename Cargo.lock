@@ -3256,6 +3256,7 @@ dependencies = [
  "futures-util",
  "hmac",
  "libc",
+ "log",
  "reqwest",
  "serde",
  "serde_json",

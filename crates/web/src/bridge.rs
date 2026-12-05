@@ -317,6 +317,9 @@ impl Browser {
             if !options.minimal_ui {
                 return Err(error);
             }
+            log::warn!(
+                "Minimal Web player startup failed: {error}; retrying with the full player UI"
+            );
             minimal.store(false, Ordering::Relaxed);
             browser.reload().await?;
             browser.await_ready().await?;
@@ -337,17 +340,23 @@ impl Browser {
             .cdp
             .request("Network.setCacheDisabled", json!({"cacheDisabled":false}))
             .await;
-        if options.minimal_ui
-            && browser
+        if options.minimal_ui {
+            let active = browser
                 .call("player.runtime", json!({}))
                 .await
-                .is_ok_and(|v| v["minimalUi"] == true)
-        {
-            let _ = browser
-                .inner
-                .cdp
-                .request("HeapProfiler.collectGarbage", json!({}))
-                .await;
+                .is_ok_and(|runtime| runtime["minimalUi"] == true);
+            if active {
+                log::info!("Minimal Web player is active");
+                let _ = browser
+                    .inner
+                    .cdp
+                    .request("HeapProfiler.collectGarbage", json!({}))
+                    .await;
+            } else {
+                log::warn!(
+                    "Minimal Web player was requested but is not active; the full player UI is running"
+                );
+            }
         }
         if options.minimal_ui {
             page::release_bundle_buffers();
