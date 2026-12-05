@@ -124,7 +124,7 @@ Receiver arguments are omitted. `Value` means `serde_json::Value`. The return co
 | `unfollow(values: &[String])` | `Result<Value, Error>` | Unfollow the supplied Spotify user URIs. |
 | `is_following(values: &[String])` | `Result<Value, Error>` | Read following status for user URIs. |
 | `history()` | `Result<Value, Error>` | Read recent listening contexts through the service API. |
-| `friend_activity()` | `Result<Value, Error>` | Read available friend-listening presence. |
+| `friend_activity()` | `Result<Value, Error>` | Read the live listening feed as a `friends` list with profile, track, context, timestamp and `isPlaying` fields. Uses cached metadata and a legacy buddy-list fallback when the live feed fails; an empty fallback does not hide a failed live read. |
 | `set_private_session(enabled: bool)` | `Result<Value, Error>` | Request a change through a compatible browser service. Unsupported in HTTP-only sessions; does not control Soloist’s native scrobble service. |
 | `set_blocked(value: &str, blocked: bool)` | `Result<Value, Error>` | Set or clear a user block. |
 | `is_blocked(value: &str)` | `Result<bool, Error>` | Check a user block. |

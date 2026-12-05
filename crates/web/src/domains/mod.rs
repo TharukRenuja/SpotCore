@@ -1,5 +1,6 @@
 //! Domain methods ported from Myspoti's Spotify API mappings (GPL-3.0-only).
 //! Common media lists are normalized; richer domain responses retain Spotify's JSON fields.
+mod activity;
 mod browsing;
 mod content;
 mod details;

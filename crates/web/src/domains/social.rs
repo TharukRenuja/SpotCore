@@ -245,13 +245,7 @@ impl Users<'_> {
         service(self.0, "RecentlyPlayedAPI", "getContexts", vec![]).await
     }
     pub async fn friend_activity(&self) -> Result<Value, Error> {
-        self.0
-            .request(
-                "GET",
-                "https://guc-spclient.spotify.com/presence-view/v1/buddylist",
-                None,
-            )
-            .await
+        super::activity::read(self.0).await
     }
     pub async fn set_private_session(&self, enabled: bool) -> Result<Value, Error> {
         let capabilities = service(self.0, "PrivateSessionAPI", "getCapabilities", vec![]).await?;
