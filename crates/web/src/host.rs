@@ -960,7 +960,7 @@ impl HostLauncher {
         {
             return Err(Error::InvalidInput("invalid sp_dc cookie"));
         }
-        let cdp = crate::cdp::Cdp::connect(host.cdp_url(), None, false).await?;
+        let cdp = crate::cdp::Cdp::connect(host.cdp_url(), None, self.defer_navigation).await?;
         let value = cdp
             .request(
                 "Network.setCookie",
@@ -974,7 +974,9 @@ impl HostLauncher {
         if value["success"] != true {
             return Err(Error::Backend("Chromium rejected session cookie".into()));
         }
-        cdp.request("Page.reload", serde_json::json!({})).await?;
+        if !self.defer_navigation {
+            cdp.request("Page.reload", serde_json::json!({})).await?;
+        }
         Ok(())
     }
 
@@ -1117,7 +1119,7 @@ impl HostLauncher {
                 &cdp_url,
                 &mut child,
                 is_custom_engine,
-                is_custom_engine && self.defer_navigation,
+                self.defer_navigation && self.engine != BrowserEngine::System,
                 Duration::from_secs(14),
             )
             .await
@@ -1279,7 +1281,11 @@ impl HostLauncher {
             cmd.arg("--disable-default-apps");
             cmd.arg("--no-default-browser-check");
             cmd.arg("--no-pings");
-            cmd.arg("https://open.spotify.com");
+            cmd.arg(if self.defer_navigation {
+                "about:blank"
+            } else {
+                "https://open.spotify.com"
+            });
         }
 
         #[cfg(unix)]
@@ -1988,6 +1994,29 @@ mod tests {
     }
 
     #[test]
+    fn chromium_defers_its_first_navigation_only_when_requested() {
+        for deferred in [false, true] {
+            let root = scratch("deferred-chromium");
+            let command = HostLauncher::new()
+                .data_dir(&root)
+                .browser_role(crate::BrowserRole::Services)
+                .defer_navigation(deferred)
+                .command(Path::new("chromium"), false, 1234)
+                .unwrap();
+            let arguments: Vec<_> = command.as_std().get_args().collect();
+            assert_eq!(
+                arguments.last().unwrap().to_str().unwrap(),
+                if deferred {
+                    "about:blank"
+                } else {
+                    "https://open.spotify.com"
+                }
+            );
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
     fn services_mode_does_not_require_or_forward_widevine() {
         let root = scratch("service-role");
         let launcher = HostLauncher::new()
@@ -2371,6 +2400,48 @@ mod tests {
         assert_eq!(found.file_name().unwrap(), WIDEVINE_LIB);
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Chromium in SPOTCORE_TEST_BROWSER and a built spotcore-engine launcher"]
+    async fn managed_chromium_seeds_its_cookie_without_leaving_blank() {
+        let binary = std::env::var_os("SPOTCORE_TEST_BROWSER").expect("Chromium path required");
+        let root = scratch("deferred-live-chromium");
+        let launcher = HostLauncher::new()
+            .engine(BrowserEngine::Chromium)
+            .host_path(PathBuf::from(binary))
+            .data_dir(&root)
+            .browser_role(crate::BrowserRole::Services)
+            .defer_navigation(true)
+            .session_cookie("isolated-fixture-cookie");
+        let mut host = launcher.clone().spawn_configured().await.unwrap();
+        launcher.seed_session(&host).await.unwrap();
+        let cdp = crate::cdp::Cdp::connect(host.cdp_url(), None, true)
+            .await
+            .unwrap();
+        let tree = cdp
+            .request("Page.getFrameTree", serde_json::json!({}))
+            .await
+            .unwrap();
+        let cookies = cdp
+            .request(
+                "Network.getCookies",
+                serde_json::json!({"urls":["https://open.spotify.com/"]}),
+            )
+            .await
+            .unwrap();
+        cdp.close().await;
+        host.shutdown().await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(tree["frameTree"]["frame"]["url"], "about:blank");
+        assert!(
+            cookies["cookies"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|cookie| cookie["name"] == "sp_dc"
+                    && cookie["value"] == "isolated-fixture-cookie")
+        );
     }
 
     #[tokio::test]

@@ -347,21 +347,65 @@ async fn minimal_startup_waits_for_the_reloaded_execution_context() {
 }
 
 #[tokio::test]
-async fn failed_minimal_bridge_retries_normal_startup_once() {
+async fn failed_minimal_bridge_does_not_retry_with_the_full_player() {
     let mock = MockBrowser::fail_injections(2).await;
-    let browser =
+    let result =
         Browser::connect_with_options(&mock.endpoint, spotcore_web::WebPlayerOptions::default())
-            .await
-            .unwrap();
-    assert!(browser.is_ready());
-    assert_eq!(
+            .await;
+    assert!(result.is_err());
+    assert!(
         mock.protocol
             .lock()
             .unwrap()
             .iter()
-            .filter(|(m, _)| m == "Page.reload")
-            .count(),
-        2
+            .filter(|(method, _)| method == "Page.reload")
+            .count()
+            <= 1
+    );
+}
+
+#[tokio::test]
+async fn rewritten_bundle_without_runtime_confirmation_is_not_success() {
+    let mock = MockBrowser::start().await;
+    mock.response.lock().unwrap()["minimalUi"] = json!(false);
+    let result =
+        Browser::connect_with_options(&mock.endpoint, spotcore_web::WebPlayerOptions::default())
+            .await;
+    assert!(
+        matches!(result, Err(Error::Backend(message)) if message.contains("did not become active"))
+    );
+}
+
+#[tokio::test]
+async fn unknown_bootstrap_is_aborted_instead_of_running_the_full_player() {
+    let mock = MockBrowser::start().await;
+    mock.response.lock().unwrap()["body"] = json!("unknown bootstrap");
+    let result =
+        Browser::connect_with_options(&mock.endpoint, spotcore_web::WebPlayerOptions::default())
+            .await;
+    assert!(result.is_err());
+    let protocol = mock.protocol.lock().unwrap();
+    let stop = protocol
+        .iter()
+        .position(|(method, _)| method == "Page.stopLoading")
+        .unwrap();
+    let disable = protocol
+        .iter()
+        .position(|(method, _)| method == "Fetch.disable")
+        .unwrap();
+    assert!(
+        stop < disable,
+        "abort navigation before releasing intercepted requests"
+    );
+    assert!(
+        protocol
+            .iter()
+            .any(|(method, _)| method == "Fetch.failRequest")
+    );
+    assert!(
+        !protocol.iter().any(
+            |(method, _)| method == "Fetch.fulfillRequest" || method == "Fetch.continueRequest"
+        )
     );
 }
 
@@ -633,4 +677,52 @@ async fn disconnected_browser_reattaches_without_navigation_or_replaying_writes(
                 "player.play" | "player.resume" | "player.next" | "player.transfer"
             ))
     );
+}
+
+#[tokio::test]
+async fn minimal_recovery_verifies_the_runtime_without_replaying_playback() {
+    for still_minimal in [true, false] {
+        let mock = MockBrowser::start().await;
+        let browser = Browser::connect_with_options(
+            &mock.endpoint,
+            spotcore_web::WebPlayerOptions::default(),
+        )
+        .await
+        .unwrap();
+        let api = Api::new(browser).unwrap();
+        mock.response.lock().unwrap()["minimalUi"] = json!(still_minimal);
+        mock.control.send(Control::Disconnect).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while api.browser().unwrap().is_ready() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        mock.calls.lock().unwrap().clear();
+        mock.protocol.lock().unwrap().clear();
+        let result = tokio::time::timeout(Duration::from_secs(2), api.reconnect_browser())
+            .await
+            .unwrap();
+        assert_eq!(result.is_ok(), still_minimal);
+        assert!(
+            !mock
+                .protocol
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(method, _)| method == "Page.reload" || method == "Page.navigate")
+        );
+        assert!(
+            !mock
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(method, _)| matches!(
+                    method.as_str(),
+                    "player.play" | "player.resume" | "player.next" | "player.transfer"
+                ))
+        );
+    }
 }

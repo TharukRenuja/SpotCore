@@ -50,7 +50,7 @@ Builder methods return the builder unless noted. Unset options use the defaults 
 
 **Builder order matters for overlapping setters:** `app_id` and `data_dir` both set the root. The later one wins. `device_name` updates both the native name and Web options. A later `web_options` replaces Web options only. Prefer one naming policy and set it last.
 
-`WebPlayerOptions` has two fields: `minimal_ui: true` and `device_name: Some("SpotCore")` by default. `minimal_ui` attempts the UI bypass only on recognized player builds. `device_name: None` keeps Spotify’s own Web label. Existing-tab attachment does not implicitly reload/rename the tab like managed startup.
+`WebPlayerOptions` has two fields: `minimal_ui: true` and `device_name: Some("SpotCore")` by default. `minimal_ui` requires the UI bypass on a recognized player build and verifies it at runtime; startup fails if the rewrite or verification fails. Use `minimal_ui: false` explicitly to allow the full player. `device_name: None` keeps Spotify’s own Web label. Existing-tab attachment does not implicitly reload/rename the tab like managed startup.
 
 ```rust
 use spotcore::{BrowserRole, SpotCore, WebPlayerOptions};

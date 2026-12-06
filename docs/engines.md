@@ -67,7 +67,7 @@ Managed Web startup probes Widevine EME access with AAC. `drm_support()` returns
 
 Initialization records candidate failures and returns `Error::NoCompatibleEngine` if none works. Authentication and invalid configuration are not retried as engine failures. On Linux, Qt/Chromium prefer experimental single-process mode and may retry with helpers. Other platforms use supported process models. Single-process Chromium disables sandbox isolation. One PID and lower RAM are not guaranteed.
 
-The launcher supervises the SDK → launcher → backend lifetime chain. Shutdown stops owned process groups/jobs. Attached browsers remain open. `WebPlayerOptions::minimal_ui` defaults to optimized startup on recognized player builds. Unknown builds retain the normal UI. This changes the UI load, not advertising or audio decryption.
+The launcher supervises the SDK → launcher → backend lifetime chain. Shutdown stops owned process groups/jobs. Attached browsers remain open. `WebPlayerOptions::minimal_ui` defaults to verified optimized startup on recognized player builds. Managed browsers stay on a blank page through cookie seeding until interception is installed. Unknown builds, failed rewrites and missing runtime confirmation return an error instead of silently running the normal UI. Set `minimal_ui: false` explicitly to use the full player. This changes the UI load, not advertising or audio decryption.
 
 **Measure memory and verify DRM/audio on each target platform.** Browser memory depends on its build, account state and workload. Cookie-backed HTTP services avoid browser startup. A successful build does not establish DRM or audible playback compatibility.
 

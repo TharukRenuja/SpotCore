@@ -76,7 +76,9 @@ impl MockBrowser {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let protocol = Arc::new(Mutex::new(Vec::new()));
         let protocol_log = protocol.clone();
-        let response = Arc::new(Mutex::new(json!({"body":"{}","base64Encoded":false})));
+        let response = Arc::new(Mutex::new(
+            json!({"body":"let o=await TE(),l=o.getFeatureFlags(),u=o.getRegistry();","base64Encoded":false}),
+        ));
         let body_response = response.clone();
         let log = calls.clone();
         let socket = tokio::spawn(async move {
@@ -150,6 +152,7 @@ impl MockBrowser {
                                     if name=="test.pending" || (name=="service.call" && body_response.lock().unwrap()["hold_service"]==params["service"]) {held.push(id);continue;}
                                     let value=match name {
                                         "test.echo"=>params,
+                                        "player.runtime"=>json!({"minimalUi":body_response.lock().unwrap().get("minimalUi").and_then(Value::as_bool).unwrap_or(true)}),
                                         "test.reorder"=>{let packet=json!({"id":id,"result":{"result":{"value":params}}});if let Some(first)=reorder.take(){ws.send(Message::Text(packet.to_string().into())).await.unwrap();ws.send(Message::Text(first)).await.unwrap();}else{reorder=Some(packet.to_string().into());}continue;},
                                         "token.get"=>body_response.lock().unwrap().get("token").cloned().unwrap_or_else(||json!({"accessToken":"test-secret","expiresAtMs":u64::MAX,"clientId":"client","appVersion":"version","isAnonymous":false})),
                                         "player.state"=>current_state.clone(),

@@ -711,11 +711,8 @@ impl SpotCoreBuilder {
     }
 
     async fn launch_candidate(&self, launcher: HostLauncher) -> Result<Spotify<WebBackend>, Error> {
-        let managed_host = launcher
-            .clone()
-            .defer_navigation(self.web_options.minimal_ui)
-            .spawn_configured()
-            .await?;
+        let launcher = launcher.defer_navigation(self.web_options.minimal_ui);
+        let managed_host = launcher.clone().spawn_configured().await?;
         let options = if managed_host.engine() == crate::web::BrowserEngine::System {
             crate::web::WebPlayerOptions {
                 minimal_ui: false,
@@ -900,6 +897,33 @@ mod engine_tests {
         assert_eq!(cookie["url"], "https://open.spotify.com/");
         assert_eq!(cookie["httpOnly"], true);
         assert!(protocol.iter().any(|(method, _)| method == "Page.reload"));
+        host.shutdown().await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[tokio::test]
+    async fn deferred_chromium_cookie_seeding_does_not_reload_before_interception() {
+        let mock = MockBrowser::start().await;
+        let root =
+            std::env::temp_dir().join(format!("spotcore-cookie-deferred-{}", std::process::id()));
+        let candidate = fixture(&root, &mock)
+            .session_cookie("private-cookie")
+            .defer_navigation(true);
+        let mut host = candidate.clone().spawn().await.unwrap();
+        candidate.seed_session(&host).await.unwrap();
+        let protocol = mock.protocol.lock().unwrap().clone();
+        let cookie = &protocol
+            .iter()
+            .find(|(method, _)| method == "Network.setCookie")
+            .unwrap()
+            .1;
+        assert_eq!(cookie["value"], "private-cookie");
+        assert_eq!(cookie["url"], "https://open.spotify.com/");
+        assert_eq!(cookie["httpOnly"], true);
+        assert!(
+            !protocol
+                .iter()
+                .any(|(method, _)| method == "Page.reload" || method == "Page.navigate")
+        );
         host.shutdown().await.unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }

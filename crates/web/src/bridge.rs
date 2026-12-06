@@ -320,25 +320,24 @@ impl Browser {
                 .request("Network.setBypassServiceWorker", json!({"bypass":true}))
                 .await?;
         }
-        let startup = async {
+        let startup = tokio::time::timeout(Duration::from_secs(65), async {
             if options.minimal_ui {
                 browser.reload().await?;
             }
-            browser
-                .wait_ready(if options.minimal_ui { 25 } else { 65 })
-                .await
-        }
-        .await;
+            browser.await_ready().await
+        })
+        .await
+        .map_err(|_| Error::Timeout)
+        .and_then(|result| result);
         if let Err(error) = startup {
-            if !options.minimal_ui {
-                return Err(error);
+            if options.minimal_ui {
+                let _ = browser
+                    .inner
+                    .cdp
+                    .request("Page.stopLoading", json!({}))
+                    .await;
             }
-            log::warn!(
-                "Minimal Web player startup failed: {error}; retrying with the full player UI"
-            );
-            minimal.store(false, Ordering::Relaxed);
-            browser.reload().await?;
-            browser.await_ready().await?;
+            return Err(error);
         }
         if let Some(name) = options
             .device_name
@@ -357,10 +356,7 @@ impl Browser {
             .request("Network.setCacheDisabled", json!({"cacheDisabled":false}))
             .await;
         if options.minimal_ui {
-            let active = browser
-                .call("player.runtime", json!({}))
-                .await
-                .is_ok_and(|runtime| runtime["minimalUi"] == true);
+            let active = browser.call("player.runtime", json!({})).await?["minimalUi"] == true;
             if active {
                 log::info!("Minimal Web player is active");
                 let _ = browser
@@ -369,9 +365,9 @@ impl Browser {
                     .request("HeapProfiler.collectGarbage", json!({}))
                     .await;
             } else {
-                log::warn!(
-                    "Minimal Web player was requested but is not active; the full player UI is running"
-                );
+                return Err(Error::Backend(
+                    "minimal Web player did not become active".into(),
+                ));
             }
         }
         if options.minimal_ui {
@@ -405,10 +401,13 @@ impl Browser {
             self.inner.role,
         )
         .await?;
-        browser.inner.minimal.store(
-            self.inner.minimal.load(Ordering::Relaxed),
-            Ordering::Relaxed,
-        );
+        let minimal = self.inner.minimal.load(Ordering::Relaxed);
+        if minimal && browser.call("player.runtime", json!({})).await?["minimalUi"] != true {
+            return Err(Error::Backend(
+                "minimal Web player was lost during recovery".into(),
+            ));
+        }
+        browser.inner.minimal.store(minimal, Ordering::Relaxed);
         Ok(browser)
     }
 

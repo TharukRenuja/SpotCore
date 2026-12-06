@@ -51,3 +51,9 @@ For generated language wrappers, use `scripts/generate_bindings.py` and follow t
 ## Submit your change
 
 Open a pull request with a short explanation of the problem, what changed and which checks you ran. Mention anything you couldn’t verify, especially platform-specific or live playback behavior. Keep unrelated cleanup in a separate change, and preserve existing third-party attribution.
+
+## Minimal browser regression matrix
+
+With Node 22+ and an installed Chromium browser, run `SPOTCORE_TEST_BROWSER=/absolute/path/to/browser node crates/web/tests/js/minimal-browser.cjs` from the repository root. This runs the SDK interceptor against fresh/reused disposable profiles, a previously executed full bundle, delayed responses and an unknown bootstrap. It verifies the executed minimal marker across reloads and CDP reconnection; it does not use a real account or play audio.
+
+Set `SPOTCORE_TEST_QT=1` for a Qt helper, `SPOTCORE_TEST_SINGLE_PROCESS=1` for single-process Chromium, or `SPOTCORE_TEST_MULTIPROCESS=1` for multiprocess Qt. `SPOTCORE_TEST_CASES=offline,live,live-throttled` adds offline recovery and live Spotify startup, including 350 ms latency and 1 MiB/s download throughput. `live-high-latency` tests 1000 ms latency and 512 KiB/s download throughput. Live cases need internet and depend on Spotify’s current bootstrap; deterministic fixtures do not. Browser-required Rust tests are ignored in ordinary CI and are invoked explicitly by this runner.

@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// Browser-side playback behavior. Existing-tab attachment never opts into a reload implicitly.
 #[derive(Debug, Clone)]
 pub struct WebPlayerOptions {
-    /// Skip the UI in known player builds; enabling this reloads the tab once.
+    /// Require the minimal UI in known player builds; startup fails if it cannot be verified.
+    /// Enabling this navigates or reloads the tab once.
     pub minimal_ui: bool,
     /// Connect name for managed Web playback; `None` keeps Spotify's own label.
     pub device_name: Option<String>,
@@ -104,14 +105,15 @@ pub(crate) async fn intercept(cdp: &Cdp, params: &Value, minimal: &AtomicBool) -
     }.await;
     let applied = result.is_ok();
     if let Err(error) = result {
-        log::warn!(
-            "Minimal Web player rewrite was not applied: {error}; retaining the full player UI"
-        );
+        log::warn!("Minimal Web player rewrite was not applied: {error}");
         if let Err(error) = cdp
-            .request("Fetch.continueRequest", json!({"requestId":id}))
+            .request(
+                "Fetch.failRequest",
+                json!({"requestId":id,"errorReason":"Aborted"}),
+            )
             .await
         {
-            log::warn!("Could not resume the original Web player bundle: {error}");
+            log::warn!("Could not abort the unmodified Web player bundle: {error}");
         }
     }
     if large {
@@ -159,7 +161,7 @@ pub(crate) async fn optimized_navigation(
         patcher.request("Page.enable", json!({})).await?;
         patcher.request("Fetch.enable", json!({"patterns":[{"urlPattern":"*cdn/build/web-player/web-player.*.js","requestStage":"Response"}]})).await?;
         navigate(cdp).await?;
-        let patched = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        let patched = tokio::time::timeout(std::time::Duration::from_secs(65), async {
             while let Ok(packet) = events.recv().await {
                 if packet["method"] == "Fetch.requestPaused" {
                     return intercept(&patcher, &packet["params"], minimal).await;
@@ -168,12 +170,18 @@ pub(crate) async fn optimized_navigation(
             false
         }).await;
         match patched {
-            Ok(true) => log::debug!("Minimal Web player bundle rewrite applied"),
-            Ok(false) => log::warn!("Minimal Web player navigation continued without a rewritten bundle"),
-            Err(_) => log::warn!("Minimal Web player bundle interception timed out; retaining the full player UI"),
+            Ok(true) => {
+                log::debug!("Minimal Web player bundle rewrite applied");
+                Ok(())
+            },
+            Ok(false) => Err(Error::Backend("minimal Web player bundle rewrite failed".into())),
+            Err(_) => Err(Error::Timeout),
         }
-        Ok(())
     }.await;
+    if result.is_err() {
+        // Disabling Fetch resumes paused requests; stop this navigation first.
+        let _ = cdp.request("Page.stopLoading", json!({})).await;
+    }
     let _ = patcher.request("Fetch.disable", json!({})).await;
     patcher.close().await;
     release_bundle_buffers();
@@ -183,6 +191,64 @@ pub(crate) async fn optimized_navigation(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    #[ignore = "requires an isolated browser with a failing bundle in SPOTCORE_TEST_CDP"]
+    async fn real_browser_rejects_unusable_bootstrap() {
+        let endpoint = std::env::var("SPOTCORE_TEST_CDP").expect("isolated endpoint required");
+        let cdp = Cdp::connect(&endpoint, None, true).await.unwrap();
+        cdp.request("Page.enable", json!({})).await.unwrap();
+        assert!(
+            optimized_navigation(&cdp, &endpoint, None, &AtomicBool::new(true))
+                .await
+                .is_err()
+        );
+        let result = cdp
+            .request(
+                "Runtime.evaluate",
+                json!({"expression":"!!window.__fullUI", "returnByValue":true}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["result"]["value"], false);
+        cdp.close().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated browser endpoint in SPOTCORE_TEST_CDP"]
+    async fn real_browser_executes_minimal_bootstrap() {
+        let endpoint = std::env::var("SPOTCORE_TEST_CDP").expect("isolated endpoint required");
+        let mut cdp = Cdp::connect(&endpoint, None, true).await.unwrap();
+        cdp.request("Page.enable", json!({})).await.unwrap();
+        cdp.request("Network.enable", json!({})).await.unwrap();
+        cdp.request("Network.setBypassServiceWorker", json!({"bypass":true}))
+            .await
+            .unwrap();
+        let minimal = AtomicBool::new(true);
+        for attempt in 0..2 {
+            if attempt == 1 {
+                cdp.close().await;
+                cdp = Cdp::connect(&endpoint, None, true).await.unwrap();
+            }
+            optimized_navigation(&cdp, &endpoint, None, &minimal)
+                .await
+                .unwrap();
+            let runtime = tokio::time::timeout(std::time::Duration::from_secs(65), async {
+                loop {
+                    let result = cdp.request("Runtime.evaluate", json!({
+                        "expression":"({minimal:!!window.__spotcorePlatform,full:!!window.__fullUI})",
+                        "returnByValue":true
+                    })).await.unwrap();
+                    let value = result["result"]["value"].clone();
+                    if value["minimal"] == true || value["full"] == true { break value; }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            }).await.expect("runtime marker never arrived");
+            assert_eq!(runtime["minimal"], true, "browser must execute the rewrite");
+            assert_eq!(runtime["full"], false, "full UI must not execute");
+        }
+        cdp.close().await;
+    }
+
     #[test]
     fn current_bootstrap_with_renamed_platform_is_minimized() {
         let source = "async function bootstrap(){let s=await I4(),l=s.getFeatureFlags(),u=s.getRegistry(),E=s.getSession(),v=s.getHistory();startUI(s)}";
