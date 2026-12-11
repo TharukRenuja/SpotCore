@@ -56,7 +56,8 @@ impl Spotify<WebBackend> {
             },
             crate::web::BrowserRole::Playback,
         )
-        .await?;
+        .await
+        .map_err(|failure| failure.error)?;
         let backend = WebBackend::new(api.clone()).await?;
         Ok(Self::new(api, backend))
     }
@@ -684,11 +685,30 @@ impl SpotCoreBuilder {
                 },
                 self.role,
             )
-            .await?;
+            .await
+            .map_err(|failure| failure.error)?;
             let backend = WebBackend::with_role(api.clone(), self.role).await?;
             return Ok(Spotify::new(api, backend));
         }
 
+        if let Some(preferred) = self.launcher.cached_candidate() {
+            match self.launch_candidate(preferred.clone()).await {
+                Ok(client) => return Ok(client),
+                Err(failure) if !failure.try_another_engine => return Err(failure.error),
+                Err(failure) => {
+                    let failure = preferred.failure(failure.error);
+                    let candidates = self
+                        .launcher
+                        .candidates()?
+                        .into_iter()
+                        .filter(|candidate| !candidate.same_candidate(&preferred))
+                        .collect();
+                    return self
+                        .launch_candidates_with_failures(candidates, vec![failure])
+                        .await;
+                }
+            }
+        }
         self.launch_candidates(self.launcher.candidates()?).await
     }
 
@@ -696,21 +716,30 @@ impl SpotCoreBuilder {
         &self,
         candidates: Vec<HostLauncher>,
     ) -> Result<Spotify<WebBackend>, Error> {
-        let mut failures = Vec::new();
+        self.launch_candidates_with_failures(candidates, Vec::new())
+            .await
+    }
+
+    async fn launch_candidates_with_failures(
+        &self,
+        candidates: Vec<HostLauncher>,
+        mut failures: Vec<spotcore_core::EngineFailure>,
+    ) -> Result<Spotify<WebBackend>, Error> {
         for candidate in candidates {
             match self.launch_candidate(candidate.clone()).await {
                 Ok(client) => return Ok(client),
                 // Changing engines cannot repair credentials or invalid app configuration.
-                Err(error @ (Error::NotAuthenticated | Error::InvalidInput(_))) => {
-                    return Err(error);
-                }
-                Err(error) => failures.push(candidate.failure(error)),
+                Err(failure) if !failure.try_another_engine => return Err(failure.error),
+                Err(failure) => failures.push(candidate.failure(failure.error)),
             }
         }
         Err(HostLauncher::unavailable(failures, self.role))
     }
 
-    async fn launch_candidate(&self, launcher: HostLauncher) -> Result<Spotify<WebBackend>, Error> {
+    async fn launch_candidate(
+        &self,
+        launcher: HostLauncher,
+    ) -> Result<Spotify<WebBackend>, LaunchFailure> {
         let launcher = launcher.defer_navigation(self.web_options.minimal_ui);
         let managed_host = launcher.clone().spawn_configured().await?;
         let options = if managed_host.engine() == crate::web::BrowserEngine::System {
@@ -721,7 +750,7 @@ impl SpotCoreBuilder {
         } else {
             self.web_options.clone()
         };
-        let result = async {
+        let result: Result<_, LaunchFailure> = async {
             launcher.seed_session(&managed_host).await?;
             let api = connect_api(
                 managed_host.cdp_url(),
@@ -743,7 +772,17 @@ impl SpotCoreBuilder {
         }
         .await;
         match result {
-            Ok((api, backend)) => Ok(Spotify::with_host(api, backend, managed_host)),
+            Ok((api, backend)) => {
+                #[cfg(feature = "native")]
+                let verified = self.native_credentials.is_none()
+                    || self.role == crate::web::BrowserRole::Services;
+                #[cfg(not(feature = "native"))]
+                let verified = true;
+                if verified {
+                    self.launcher.remember_candidate(&launcher);
+                }
+                Ok(Spotify::with_host(api, backend, managed_host))
+            }
             Err(error) => {
                 let mut host = managed_host;
                 host.shutdown().await?;
@@ -753,15 +792,50 @@ impl SpotCoreBuilder {
     }
 }
 
+#[derive(Debug)]
+struct LaunchFailure {
+    error: Error,
+    try_another_engine: bool,
+}
+
+impl From<Error> for LaunchFailure {
+    fn from(error: Error) -> Self {
+        Self {
+            try_another_engine: engine_fallback_allowed(&error),
+            error,
+        }
+    }
+}
+
+impl LaunchFailure {
+    fn session(error: Error) -> Self {
+        Self {
+            try_another_engine: matches!(error, Error::Disconnected),
+            error,
+        }
+    }
+}
+
+fn engine_fallback_allowed(error: &Error) -> bool {
+    !matches!(
+        error,
+        Error::NotAuthenticated
+            | Error::InvalidInput(_)
+            | Error::AccountRestricted(_)
+            | Error::FeatureUnavailable { .. }
+            | Error::Http { .. }
+    )
+}
+
 async fn connect_api(
     endpoint: &str,
     paths: Option<&Paths>,
     timeout: std::time::Duration,
     options: crate::web::WebPlayerOptions,
     role: crate::web::BrowserRole,
-) -> Result<Api, Error> {
+) -> Result<Api, LaunchFailure> {
     let start = std::time::Instant::now();
-    let mut last_error = Error::Disconnected;
+    let mut last_error = LaunchFailure::from(Error::Disconnected);
 
     let api = loop {
         if start.elapsed() > timeout {
@@ -779,16 +853,19 @@ async fn connect_api(
             Ok(api) => match api.is_signed_in().await {
                 Ok(true) => break api,
                 Ok(false) => {
-                    last_error = Error::NotAuthenticated;
+                    last_error = LaunchFailure::session(Error::NotAuthenticated);
                     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                 }
                 Err(e) => {
-                    last_error = e;
+                    if !engine_fallback_allowed(&e) {
+                        return Err(LaunchFailure::session(e));
+                    }
+                    last_error = LaunchFailure::session(e);
                     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                 }
             },
             Err(e) => {
-                last_error = e;
+                last_error = e.into();
                 tokio::time::sleep(std::time::Duration::from_millis(250)).await;
             }
         }
@@ -816,6 +893,31 @@ mod engine_tests {
             .engine(crate::BrowserEngine::Chromium)
             .host_path(script)
             .cdp_port(mock.endpoint.rsplit(':').next().unwrap().parse().unwrap())
+    }
+
+    #[test]
+    fn account_and_http_failures_do_not_reselect_a_browser() {
+        for error in [
+            Error::NotAuthenticated,
+            Error::InvalidInput("bad config"),
+            Error::AccountRestricted("account"),
+            Error::Http {
+                status: 503,
+                retry_after: None,
+            },
+        ] {
+            assert!(!engine_fallback_allowed(&error));
+        }
+        assert!(engine_fallback_allowed(&Error::DrmUnavailable(
+            "AAC".into()
+        )));
+        assert!(engine_fallback_allowed(&Error::Disconnected));
+        assert!(!LaunchFailure::session(Error::Timeout).try_another_engine);
+        assert!(
+            !LaunchFailure::session(Error::Backend("service unavailable".into()))
+                .try_another_engine
+        );
+        assert!(LaunchFailure::from(Error::Timeout).try_another_engine);
     }
 
     #[tokio::test]
@@ -851,8 +953,35 @@ mod engine_tests {
                 .iter()
                 .any(|(method, _)| method == "player.drmSupport")
         );
+        let cached = builder.launcher.cached_candidate().unwrap();
+        assert_eq!(
+            cached.failure(Error::Unsupported).path,
+            Some(root.join("good/engine"))
+        );
         sdk.host.as_mut().unwrap().shutdown().await.unwrap();
         drop(sdk);
+        let next_browser = MockBrowser::start().await;
+        let mut next = SpotCoreBuilder::new().data_dir(&root);
+        next.launcher = next.launcher.cdp_port(
+            next_browser
+                .endpoint
+                .rsplit(':')
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap(),
+        );
+        let mut reused = next.launch_web().await.unwrap();
+        assert!(
+            next_browser
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(method, _)| method == "player.drmSupport")
+        );
+        reused.host.as_mut().unwrap().shutdown().await.unwrap();
+        drop(reused);
         std::fs::remove_dir_all(root).unwrap();
     }
 

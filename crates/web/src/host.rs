@@ -1,6 +1,9 @@
 //! Host process discovery, launcher, and RAII lifecycle management for SpotCore.
 
 use spotcore_core::Error;
+#[path = "browser_discovery.rs"]
+mod discovery;
+use discovery::BrowserCommand;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -274,10 +277,23 @@ fn engine_command(bin_path: &Path, root: &Path) -> Result<Command, Error> {
 /// Discovers an installed Chromium-based browser (Chrome, Brave, Edge, Chromium)
 /// for zero-dependency universal fallback execution.
 pub fn find_system_browser() -> Option<PathBuf> {
-    find_system_browsers().into_iter().next()
+    installed_browsers()
+        .into_iter()
+        .find(|command| command.args.is_empty() && !command.unsupported())
+        .map(|command| command.executable)
 }
 
-fn find_system_browsers() -> Vec<PathBuf> {
+fn installed_browsers() -> Vec<BrowserCommand> {
+    discovery::unique(
+        discovery::installed().into_iter().chain(
+            known_browser_paths()
+                .into_iter()
+                .map(BrowserCommand::direct),
+        ),
+    )
+}
+
+fn known_browser_paths() -> Vec<PathBuf> {
     let mut found = Vec::new();
     if let Ok(path) = std::env::var("SPOTCORE_BROWSER") {
         let p = PathBuf::from(path);
@@ -297,6 +313,13 @@ fn find_system_browsers() -> Vec<PathBuf> {
         "chromium-browser",
         "chrome",
         "msedge",
+        "vivaldi",
+        "vivaldi-stable",
+        "helium",
+        "helium-browser",
+        "opera",
+        "opera-stable",
+        "ungoogled-chromium",
     ];
 
     if let Ok(path_var) = std::env::var("PATH") {
@@ -585,7 +608,7 @@ fn write_profile_json(path: &Path, value: &serde_json::Value) -> Result<(), Erro
     if result.is_err() {
         let _ = std::fs::remove_file(temp);
     }
-    result.map_err(|_| Error::Backend("could not save Chromium DRM configuration".into()))
+    result.map_err(|_| Error::Backend("could not save browser configuration".into()))
 }
 
 fn prepare_chromium_drm(
@@ -738,12 +761,35 @@ fn kill_process_group(group: Option<u32>) {
     let _ = group;
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PreferredEngine {
+    schema: u8,
+    engine: String,
+    command: BrowserCommand,
+    helpers: bool,
+    fingerprint: (u64, u64),
+}
+
+fn executable_fingerprint(path: &Path) -> Option<(u64, u64)> {
+    let metadata = std::fs::metadata(path).ok()?;
+    let modified = metadata
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos()
+        .try_into()
+        .ok()?;
+    Some((metadata.len(), modified))
+}
+
 /// Builder and launcher for the SpotCore host process.
 #[derive(Clone)]
 pub struct HostLauncher {
     application_name: String,
     helper_names: spotcore_core::HelperNames,
     host_path: Option<PathBuf>,
+    browser_args: Vec<String>,
     data_root: Option<PathBuf>,
     profile_dir: Option<PathBuf>,
     widevine_path: Option<PathBuf>,
@@ -780,6 +826,7 @@ impl Default for HostLauncher {
             application_name: "SpotCore".into(),
             helper_names: Default::default(),
             host_path: None,
+            browser_args: Vec::new(),
             data_root: None,
             profile_dir: None,
             widevine_path: None,
@@ -822,6 +869,7 @@ impl HostLauncher {
 
     pub fn host_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.host_path = Some(path.into());
+        self.browser_args.clear();
         self
     }
 
@@ -889,18 +937,70 @@ impl HostLauncher {
     where
         F: std::ops::AsyncFnOnce(crate::Api) -> Result<T, Error>,
     {
-        let (host, is_engine) = self.resolve_host()?;
-        let root = self.root()?;
-        let profile = self.profile_dir.clone().unwrap_or(root.join("profile"));
-        login_interactive_named(
-            &host,
-            is_engine,
-            Some(&profile),
-            &self.application_name,
-            &root,
-            finish,
-        )
-        .await
+        let cached = self
+            .cached_candidate()
+            .filter(|candidate| candidate.engine != BrowserEngine::System);
+        let mut candidates = cached.clone().into_iter().collect::<Vec<_>>();
+        let mut discovered = false;
+        let mut failures = Vec::new();
+        loop {
+            for candidate in candidates.drain(..) {
+                if self.automatic() && candidate.engine == BrowserEngine::System {
+                    continue;
+                }
+                let started = async {
+                    let (host, is_engine) = candidate.resolve_host()?;
+                    let root = candidate.root()?;
+                    let profile = candidate
+                        .profile_dir
+                        .clone()
+                        .unwrap_or(root.join("profile"));
+                    let command = BrowserCommand {
+                        executable: host,
+                        args: candidate.browser_args.clone(),
+                    };
+                    start_login(
+                        &command,
+                        is_engine,
+                        &profile,
+                        &candidate.application_name,
+                        &root,
+                    )
+                    .await
+                }
+                .await;
+                match started {
+                    Ok((mut owned, cdp)) => {
+                        // Once the window is ready, account errors and the callback must never be retried.
+                        position_login(&cdp).await;
+                        let root = candidate.root()?;
+                        let child = owned.child.as_mut().expect("owned login process");
+                        let api = wait_for_login(child, &cdp, async |cookie| {
+                            let api =
+                                crate::Api::from_cookie(cookie, &spotcore_core::Paths::new(&root))?;
+                            api.users().me().await?;
+                            Ok(api)
+                        })
+                        .await?;
+                        return finish_login(child, &cdp, api, finish).await;
+                    }
+                    Err(error) => failures.push(candidate.failure(error)),
+                }
+            }
+            if discovered {
+                return Err(Self::unavailable(failures, self.role));
+            }
+            candidates = self
+                .candidates()?
+                .into_iter()
+                .filter(|candidate| {
+                    !cached
+                        .as_ref()
+                        .is_some_and(|saved| saved.same_candidate(candidate))
+                })
+                .collect();
+            discovered = true;
+        }
     }
 
     /// WKWebView stores account data outside the profile directory; remove its named store first.
@@ -993,6 +1093,15 @@ impl HostLauncher {
             return Ok(self.process_modes());
         }
         let root = self.root()?;
+        if let Some(path) = std::env::var_os("SPOTCORE_BROWSER") {
+            let command = BrowserCommand::direct(PathBuf::from(path));
+            if !command.available() {
+                return Err(Error::InvalidInput(
+                    "SPOTCORE_BROWSER must name an executable browser file",
+                ));
+            }
+            return Ok(self.browser_candidate(&root, command).process_modes());
+        }
         let mut system = self.clone().engine(BrowserEngine::System);
         if system.profile_dir.is_none() {
             system.profile_dir = Some(root.join("profiles/system"));
@@ -1000,23 +1109,136 @@ impl HostLauncher {
         let mut qt = self.clone().engine(BrowserEngine::Qt);
         qt.host_path = find_named_host_in(&root, &self.helper_names);
         let mut candidates = vec![qt, system];
-        let browsers = find_system_browsers();
+        let browsers = installed_browsers();
         if browsers.is_empty() {
             candidates.push(self.clone().engine(BrowserEngine::Chromium));
         } else {
-            candidates.extend(browsers.into_iter().map(|path| {
-                let mut candidate = self.clone().engine(BrowserEngine::Chromium);
-                if candidate.profile_dir.is_none() {
-                    let name = path.file_name().unwrap_or_default();
-                    candidate.profile_dir = Some(root.join("profiles/chromium").join(name));
-                }
-                candidate.host_path(path)
-            }));
+            candidates.extend(
+                browsers
+                    .into_iter()
+                    .map(|command| self.browser_candidate(&root, command)),
+            );
         }
         Ok(candidates
             .into_iter()
             .flat_map(|candidate| candidate.process_modes())
             .collect())
+    }
+
+    fn browser_candidate(&self, root: &Path, command: BrowserCommand) -> Self {
+        let mut candidate = self.clone().engine(BrowserEngine::Chromium);
+        if candidate.profile_dir.is_none() {
+            candidate.profile_dir = Some(root.join("profiles/chromium").join(command.identity()));
+        }
+        candidate.host_path = Some(command.executable);
+        candidate.browser_args = command.args;
+        candidate
+    }
+
+    fn preference_file(&self) -> Result<PathBuf, Error> {
+        let role = match self.role {
+            crate::BrowserRole::Playback => "playback",
+            crate::BrowserRole::Services => "services",
+        };
+        Ok(self.root()?.join(format!("preferred-engine-{role}.json")))
+    }
+
+    /// The last fully initialized engine. Does not enumerate or launch installed browsers.
+    /// Explicit engine, host and browser overrides always take precedence.
+    pub fn cached_candidate(&self) -> Option<Self> {
+        if !self.automatic() || std::env::var_os("SPOTCORE_BROWSER").is_some() {
+            return None;
+        }
+        let file = self.preference_file().ok()?;
+        if std::fs::metadata(&file).ok()?.len() > 64 * 1024 {
+            return None;
+        }
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        std::fs::File::open(file)
+            .ok()?
+            .take(64 * 1024 + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() > 64 * 1024 {
+            return None;
+        }
+        let saved: PreferredEngine = serde_json::from_slice(&bytes).ok()?;
+        if saved.schema != 1 || !saved.command.available() {
+            return None;
+        }
+        let engine = match saved.engine.as_str() {
+            "chromium" => BrowserEngine::Chromium,
+            "qt" => BrowserEngine::Qt,
+            "system" => BrowserEngine::System,
+            _ => return None,
+        };
+        if executable_fingerprint(&saved.command.executable)? != saved.fingerprint {
+            log::debug!(
+                "Preferred browser executable changed; revalidating its startup capabilities"
+            );
+        }
+        let mut candidate = if engine == BrowserEngine::Chromium {
+            self.browser_candidate(&self.root().ok()?, saved.command)
+        } else {
+            let mut candidate = self
+                .clone()
+                .engine(engine)
+                .host_path(saved.command.executable);
+            if engine == BrowserEngine::System && candidate.profile_dir.is_none() {
+                candidate.profile_dir = Some(self.root().ok()?.join("profiles/system"));
+            }
+            candidate
+        };
+        candidate.helpers = saved.helpers;
+        Some(candidate)
+    }
+
+    /// Remembers a candidate only after the caller has verified session and role capabilities.
+    /// Persistence is best effort and never turns a working session into a startup error.
+    pub fn remember_candidate(&self, candidate: &Self) {
+        if !self.automatic() || std::env::var_os("SPOTCORE_BROWSER").is_some() {
+            return;
+        }
+        let saved = (|| {
+            let (path, _) = candidate.resolve_host().ok()?;
+            let executable = std::path::absolute(path).ok()?;
+            let fingerprint = executable_fingerprint(&executable)?;
+            let engine = match candidate.engine {
+                BrowserEngine::Chromium => "chromium",
+                BrowserEngine::Qt => "qt",
+                BrowserEngine::System => "system",
+                BrowserEngine::Auto => return None,
+            };
+            Some(PreferredEngine {
+                schema: 1,
+                engine: engine.into(),
+                command: BrowserCommand {
+                    executable,
+                    args: candidate.browser_args.clone(),
+                },
+                helpers: candidate.helpers,
+                fingerprint,
+            })
+        })();
+        if let Some(saved) = saved {
+            let result = self.preference_file().and_then(|file| {
+                let value = serde_json::to_value(saved)
+                    .map_err(|error| Error::Backend(error.to_string()))?;
+                write_profile_json(&file, &value)
+            });
+            if let Err(error) = result {
+                log::warn!("Could not remember the initialized browser engine: {error}");
+            }
+        }
+    }
+
+    /// Identifies one concrete launch attempt, including Linux process mode and wrapper arguments.
+    pub fn same_candidate(&self, other: &Self) -> bool {
+        self.engine == other.engine
+            && self.host_path == other.host_path
+            && self.browser_args == other.browser_args
+            && self.helpers == other.helpers
     }
 
     fn process_modes(&self) -> Vec<Self> {
@@ -1208,7 +1430,29 @@ impl HostLauncher {
                 "configured Widevine library does not exist",
             ));
         }
+        if !is_custom_engine
+            && (BrowserCommand {
+                executable: bin_path.to_owned(),
+                args: self.browser_args.clone(),
+            })
+            .unsupported()
+        {
+            return Err(Error::Backend(
+                "installed browser does not support the Chromium CDP/profile integration".into(),
+            ));
+        }
         let mut cmd = engine_command(bin_path, &root)?;
+        if !is_custom_engine {
+            if bin_path.file_name().is_some_and(|name| name == "flatpak")
+                && self.browser_args.first().is_some_and(|arg| arg == "run")
+            {
+                cmd.arg("run")
+                    .arg(format!("--filesystem={}", profile.display()))
+                    .args(self.browser_args.iter().skip(1));
+            } else {
+                cmd.args(&self.browser_args);
+            }
+        }
         cmd.env("SPOTCORE_APP_NAME", &self.application_name);
 
         if is_custom_engine {
@@ -1387,23 +1631,14 @@ pub async fn login_interactive(
     host_path: Option<&Path>,
     profile_dir: Option<&Path>,
 ) -> Result<(), Error> {
-    let root = spotcore_core::Paths::discover()?;
-    let (host, is_engine) = host_path
-        .map(|path| (path.to_owned(), true))
-        .or_else(|| find_host().map(|path| (path, true)))
-        .or_else(|| find_system_browser().map(|path| (path, false)))
-        .ok_or_else(|| {
-            Error::Backend("no managed engine or Chromium browser found for login".into())
-        })?;
-    login_interactive_named(
-        &host,
-        is_engine,
-        profile_dir,
-        "SpotCore",
-        root.root(),
-        async |_| Ok(()),
-    )
-    .await
+    let mut launcher = HostLauncher::new();
+    if let Some(path) = host_path {
+        launcher = launcher.engine(BrowserEngine::Qt).host_path(path);
+    }
+    if let Some(profile) = profile_dir {
+        launcher = launcher.profile_dir(profile);
+    }
+    launcher.login().await
 }
 
 const LOGIN_URL: &str =
@@ -1436,14 +1671,33 @@ async fn position_login(cdp: &crate::cdp::Cdp) {
 }
 
 fn login_command(
-    host_bin: &Path,
+    browser: &BrowserCommand,
     root: &Path,
     profile: &Path,
     is_engine: bool,
     application_name: &str,
     port: u16,
 ) -> Result<Command, Error> {
-    let mut cmd = engine_command(host_bin, root)?;
+    let mut cmd = engine_command(&browser.executable, root)?;
+    if !is_engine {
+        if browser.unsupported() {
+            return Err(Error::Backend(
+                "browser does not support Chromium login integration".into(),
+            ));
+        }
+        if browser
+            .executable
+            .file_name()
+            .is_some_and(|name| name == "flatpak")
+            && browser.args.first().is_some_and(|arg| arg == "run")
+        {
+            cmd.arg("run")
+                .arg(format!("--filesystem={}", profile.display()))
+                .args(browser.args.iter().skip(1));
+        } else {
+            cmd.args(&browser.args);
+        }
+    }
     cmd.env("SPOTCORE_APP_NAME", application_name);
     if is_engine {
         cmd.args(["--login", "--verified-login", "--profile-dir"])
@@ -1472,28 +1726,24 @@ fn login_command(
     Ok(cmd)
 }
 
-async fn login_interactive_named<T, F>(
-    host_bin: &Path,
+async fn start_login(
+    browser: &BrowserCommand,
     is_engine: bool,
-    profile_dir: Option<&Path>,
+    profile: &Path,
     application_name: &str,
     root: &Path,
-    finish: F,
-) -> Result<T, Error>
-where
-    F: std::ops::AsyncFnOnce(crate::Api) -> Result<T, Error>,
-{
-    let profile = profile_dir
-        .map(PathBuf::from)
-        .unwrap_or_else(default_profile_dir);
-    spotcore_core::Paths::new(&profile)
+) -> Result<(ManagedHost, crate::cdp::Cdp), Error> {
+    spotcore_core::Paths::new(profile)
         .prepare()
         .map_err(|_| Error::Backend("cannot prepare the isolated login profile".into()))?;
     let port = find_free_port()?;
-    let mut cmd = login_command(host_bin, root, &profile, is_engine, application_name, port)?;
-    let child = cmd
-        .spawn()
-        .map_err(|_| Error::Backend("failed to spawn the managed login window".into()))?;
+    let mut cmd = login_command(browser, root, profile, is_engine, application_name, port)?;
+    let child = cmd.spawn().map_err(|error| {
+        Error::Backend(format!(
+            "failed to spawn managed login window {}: {error}",
+            browser.executable.display()
+        ))
+    })?;
     let mut owned = ManagedHost {
         process_group: if cfg!(unix) { child.id() } else { None },
         child: Some(child),
@@ -1513,8 +1763,10 @@ where
         if tokio::time::Instant::now() >= startup_deadline {
             return Err(Error::Backend("The sign-in window did not become ready. Check the installed browser helper and try again.".into()));
         }
-        if child.try_wait().map_err(|_| Error::Disconnected)?.is_some() {
-            return Err(Error::NotAuthenticated);
+        if let Some(status) = child.try_wait().map_err(|_| Error::Disconnected)? {
+            return Err(Error::Backend(format!(
+                "managed login browser exited before CDP became ready: {status}"
+            )));
         }
         if let Ok(Ok(cdp)) = tokio::time::timeout(
             Duration::from_secs(2),
@@ -1526,14 +1778,7 @@ where
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     };
-    position_login(&cdp).await;
-    let api = wait_for_login(child, &cdp, async |cookie| {
-        let api = crate::Api::from_cookie(cookie, &spotcore_core::Paths::new(root))?;
-        api.users().me().await?;
-        Ok(api)
-    })
-    .await?;
-    finish_login(child, &cdp, api, finish).await
+    Ok((owned, cdp))
 }
 
 async fn wait_for_login<T>(
@@ -1879,7 +2124,7 @@ mod tests {
         )
         .unwrap();
         let engine = login_command(
-            &backend,
+            &BrowserCommand::direct(backend.clone()),
             &root,
             &root.join("profile"),
             true,
@@ -1895,7 +2140,7 @@ mod tests {
         assert!(args.iter().any(|arg| arg == "--verified-login"));
         assert!(!args.iter().any(|arg| arg.starts_with("--user-data-dir=")));
         let browser = login_command(
-            &backend,
+            &BrowserCommand::direct(backend.clone()),
             &root,
             &root.join("profile"),
             false,
@@ -1910,6 +2155,29 @@ mod tests {
             .collect();
         assert!(!args.iter().any(|arg| arg == "--verified-login"));
         assert!(args.iter().any(|arg| arg.starts_with("--user-data-dir=")));
+        let wrapped = login_command(
+            &BrowserCommand {
+                executable: PathBuf::from("flatpak"),
+                args: vec!["run".into(), "org.example.Browser".into()],
+            },
+            &root,
+            &root.join("profile"),
+            false,
+            "SpotDesk",
+            1234,
+        )
+        .unwrap();
+        let args: Vec<_> = wrapped
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let app = args
+            .iter()
+            .position(|arg| arg == "org.example.Browser")
+            .unwrap();
+        assert!(args[app - 1].starts_with("--filesystem="));
+        assert!(args[app + 1].starts_with("--user-data-dir="));
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -2127,6 +2395,80 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("wrapper child survived failed startup");
+    }
+
+    #[test]
+    fn preferred_engine_round_trip_is_scoped_and_does_not_store_credentials() {
+        let root = scratch("preferred-engine");
+        let binary = root.join(if cfg!(windows) {
+            "browser.exe"
+        } else {
+            "browser"
+        });
+        std::fs::write(&binary, "fixture").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let base = HostLauncher::new()
+            .data_dir(&root)
+            .session_cookie("never-persist-this");
+        let mut candidate = base.browser_candidate(&root, BrowserCommand::direct(binary.clone()));
+        candidate.helpers = true;
+        base.remember_candidate(&candidate);
+        let cached = base.cached_candidate().unwrap();
+        assert!(cached.same_candidate(&candidate));
+        assert_eq!(cached.profile_dir, candidate.profile_dir);
+        let file = base.preference_file().unwrap();
+        assert!(
+            !std::fs::read_to_string(&file)
+                .unwrap()
+                .contains("never-persist-this")
+        );
+        assert!(
+            base.clone()
+                .browser_role(crate::BrowserRole::Services)
+                .cached_candidate()
+                .is_none()
+        );
+        assert!(
+            base.clone()
+                .engine(BrowserEngine::Chromium)
+                .cached_candidate()
+                .is_none()
+        );
+        // Updating the installation revalidates the same choice, without full discovery.
+        std::fs::write(&binary, "updated fixture").unwrap();
+        assert!(base.cached_candidate().unwrap().same_candidate(&candidate));
+        std::fs::remove_file(&binary).unwrap();
+        assert!(base.cached_candidate().is_none());
+        std::fs::write(&file, "not JSON").unwrap();
+        assert!(base.cached_candidate().is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sandboxed_browser_applications_have_separate_owned_profiles() {
+        let root = scratch("wrapper-profiles");
+        let base = HostLauncher::new().data_dir(&root);
+        let first = base.browser_candidate(
+            &root,
+            BrowserCommand {
+                executable: "/usr/bin/flatpak".into(),
+                args: vec!["run".into(), "org.example.One".into()],
+            },
+        );
+        let second = base.browser_candidate(
+            &root,
+            BrowserCommand {
+                executable: "/usr/bin/flatpak".into(),
+                args: vec!["run".into(), "org.example.Two".into()],
+            },
+        );
+        assert_ne!(first.profile_dir, second.profile_dir);
+        assert!(!first.same_candidate(&second));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

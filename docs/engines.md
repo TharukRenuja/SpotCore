@@ -6,7 +6,7 @@ Just fetching data or controlling another device? With a cookie, you don’t nee
 
 | Selection | Backend | Use |
 | --- | --- | --- |
-| `BrowserEngine::Auto` | Automatic candidates | Prefers Qt for playback, then compatible fallback candidates |
+| `BrowserEngine::Auto` | Automatic candidates | Reuses the last verified engine; otherwise tries Qt and discovered browser candidates |
 | `BrowserEngine::Qt` | `spotcore-qt-engine` | SDK host using installed system QtWebEngine |
 | `BrowserEngine::Chromium` | Installed Chromium-family browser | Playback where DRM and codecs work |
 | `BrowserEngine::System` | `spotcore-system-engine` | Experimental browser services adapter. Not a Web playback backend |
@@ -37,6 +37,24 @@ The opt-in applies to managed browser sessions and interactive login throughout 
 Embedding requires no extraction, runtime file writes or separate launcher build. The browser backend, Qt runtime and DRM requirements are unchanged. Applications that do not opt in retain standalone-launcher discovery.
 
 The optional system helper builds with `cargo build -p spotcore-system-engine --release --locked`. Linux needs WebKitGTK 4.1/GTK development libraries. Windows uses WebView2 and macOS uses WKWebView. Cookie-backed HTTP is the simpler path for services and avoids loading these adapters.
+
+## Browser discovery and the remembered engine
+
+Auto discovery reads Linux XDG browser desktop entries (including exported Flatpak/Snap entries), Windows StartMenuInternet registrations in both registry views, and macOS browser application bundles through Spotlight and their URL-handler metadata. Common installation paths and PATH aliases remain a fallback for unregistered installations. This is installation discovery, not a scan of personal browser history or cookies. Portable applications that do not register themselves may need an explicit path.
+
+A registration only makes a browser a candidate. Startup still verifies the control connection, Spotify session, and the role's capabilities. Web playback must pass Widevine EME and AAC checks. Known non-CDP families such as Firefox, Safari and Falkon are rejected without launching them with Chromium profile flags; other discovered candidates must pass the live checks. A Qt-based browser is not a replacement for the SDK's Qt helper protocol.
+
+After complete initialization, Auto saves the working executable, process mode, and executable fingerprint under `preferred-engine-playback.json` or `preferred-engine-services.json` in the SDK data root. Credentials are not stored in these files. The next launch tries that engine directly without enumerating installations. Browser updates revalidate the same selection. Missing or rejected engines trigger fresh discovery; a replacement is saved only after it successfully initializes. Session/authentication, account-policy and HTTP service errors do not disqualify an engine or overwrite its preference.
+
+Managed Chromium profiles are isolated by executable and wrapper application identity under `profiles/chromium/`. Desktop-entry flags for a user's personal profile, URLs, and shell commands are not forwarded. Flatpak receives access only to the configured SDK profile for that launch; other sandbox restrictions still apply and can reject a candidate. Runtime libraries and protected-media components are not bundled or installed automatically.
+
+Explicit engine/host choices bypass remembered selection. `SPOTCORE_BROWSER` names a Chromium-compatible executable directly and also bypasses Auto's saved preference and fallback selection. An invalid explicit path is an input error, not an internet error. For example, when that is the installed executable:
+
+```sh
+SPOTCORE_BROWSER=/usr/bin/vivaldi-stable your-application
+```
+
+When no engine succeeds, `Error::NoCompatibleEngine` retains each rejected candidate's path and typed cause, plus the runtime requirements. Applications should show these diagnostics separately from actual network and sign-in errors.
 
 ## Explicit configuration
 
